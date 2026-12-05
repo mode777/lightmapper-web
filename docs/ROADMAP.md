@@ -146,7 +146,9 @@ Everything here is unit-testable without a GPU.
   light masks/exposure, the up/down-facing shadow asymmetry, and a
   Vogel-disk penumbra that is unbiased against a Monte-Carlo reference).
   A micro-scene's whole readback was bit-identical across repeated bakes
-  in a page and across page loads (determinism probe).
+  in a page and across page loads (determinism probe). Both checks,
+  `--stage m2` and `--stage m3`, also pass against the deployed Pages
+  site (`--url`, 2026-12-05).
 - Porting findings worth knowing (all in playbook §9, kept on purpose —
   ADR-0016): Godot's lightmapper casts **no direct shadows on surfaces
   facing straight down** (ceilings), traces only half of its soft-shadow

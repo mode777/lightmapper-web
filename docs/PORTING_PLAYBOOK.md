@@ -312,6 +312,15 @@ Once the Pages deploy is green, point it at the published build instead —
 check that the *deployed* site works (asset URLs, worker, embedded shaders),
 not just the local one.
 
+Reading a `--screenshot` of it: the capability swatch comes out **white** —
+already so in the M2 build, at page load, before any bake, while a 2D canvas
+in the same frame is captured correctly. That is how a WebGPU canvas
+photographs in chrome-headless-shell + SwiftShader, not a probe failure (the
+"WebGPU is working." line and the checks are the evidence). And the page's
+own Run button bakes at the select's default, medium (128 rays, about 6
+minutes on the box), where `--stage m3` asks for `quality=low` (32 rays,
+about 2 minutes): a slower bake from the button is not a regression.
+
 1. Build a headless Godot (or use a desktop install) at the pinned commit;
    uncomment `#define DEBUG_TEXTURES` in `lightmapper_rd.cpp` — it saves
    numbered EXRs per stage (`0_albedo_*`, `1_position_*`, `2_light_primary_*`,
