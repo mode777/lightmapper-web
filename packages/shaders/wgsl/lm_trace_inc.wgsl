@@ -5,8 +5,9 @@
 // Provenance: godot/modules/lightmapper_rd/lm_compute.glsl @
 // 67421f36e5069e62573c44beb8dd2f8f91e065b0 (Nov 20, 2026) — functions
 // `ray_hits_triangle`, `ray_box_test`, `trace_ray`,
-// `trace_ray_closest_hit_distance` (verbatim from the MODE_UNOCCLUDE /
-// MODE_DIRECT_LIGHT common section).
+// `trace_ray_closest_hit_distance`, `trace_ray_closest_hit_triangle_albedo_alpha`
+// (verbatim from the unconditional common section that every version of
+// lm_compute.glsl shares).
 // License: MIT — Godot Engine contributors. See NOTICE.md.
 //
 // PORT notes:
@@ -14,6 +15,8 @@
 //  - GLSL scalar/vector implicit conversions (e.g. `1.0 / vec3`) are made
 //    explicit (`vec3<f32>(1.0) / …`) — WGSL has no mixed-type arithmetic.
 //  - `findLSB(x)` → `firstTrailingBit(x)`; bit ops on u32.
+//  - The local the GLSL calls `distance` is renamed (`distance` is a WGSL
+//    built-in function).
 //  - CLUSTER_SIZE is a fixed knob (16, docs/DESIGN.md §2), so Godot's
 //    `#if CLUSTER_SIZE > 32` CLUSTER_TRIANGLE_ITERATION branch is never
 //    taken and is omitted (the inner block runs once, exactly as compiled
@@ -265,4 +268,48 @@ fn trace_ray_closest_hit_distance(
   var triangle: u32;
   var barycentric: vec3<f32>;
   return trace_ray(p_from, p_to, false, r_distance, r_normal, &triangle, &barycentric);
+}
+
+// Closest hit with the hit triangle's albedo/opacity and world position —
+// the shadow-ray query of `trace_direct_light` (transparency: albedo alpha
+// is the surface's opacity).
+//
+// GODOT-QUIRK: the albedo is sampled BILINEARLY at the hit, and the albedo
+// atlas is black with alpha 0 wherever no chart covers a texel. A hit
+// within about one lightmap texel of an occluder's chart edge therefore
+// reads alpha < 1 and counts as (partly) transparent — the shadow ray
+// passes on. Silhouettes of occluders leak light over roughly one of the
+// OCCLUDER's lightmap texels. Upstream behaves identically; keep occluders
+// in analytic checks either fully opaque (albedoOnUv2) or edge-free.
+fn trace_ray_closest_hit_triangle_albedo_alpha(
+  p_from: vec3<f32>,
+  p_to: vec3<f32>,
+  r_albedo_alpha: ptr<function, vec4<f32>>,
+  r_hit_position: ptr<function, vec3<f32>>,
+) -> u32 {
+  var hit_distance: f32;
+  var normal: vec3<f32>;
+  var tidx: u32;
+  var barycentric: vec3<f32>;
+
+  let ret = trace_ray(p_from, p_to, false, &hit_distance, &normal, &tidx, &barycentric);
+  // On a miss both outputs stay untouched, exactly like the GLSL (callers
+  // pre-initialize them).
+  if (ret != RAY_MISS) {
+    let vert0 = vertices[triangles[tidx].indices.x];
+    let vert1 = vertices[triangles[tidx].indices.y];
+    let vert2 = vertices[triangles[tidx].indices.z];
+
+    // GLSL: vec3 uvw = vec3(barycentric-interpolated uv, float(slice)).
+    let uv = barycentric.x * vert0.uv + barycentric.y * vert1.uv + barycentric.z * vert2.uv;
+
+    // GLSL: textureLod(sampler2DArray(albedo_tex, linear_sampler), uvw, 0)
+    // — bilinear albedo lookup at the hit. textureSampleLevel is the
+    // explicit-LOD sampling form, valid in compute shaders (textureSample
+    // with implicit LOD is not).
+    (*r_albedo_alpha) = textureSampleLevel(albedo_tex, linear_sampler, uv, triangles[tidx].slice, 0.0);
+    (*r_hit_position) = barycentric.x * vert0.position + barycentric.y * vert1.position + barycentric.z * vert2.position;
+  }
+
+  return ret;
 }

@@ -13,7 +13,10 @@
 
 import lmCommonIncSource from '../wgsl/lm_common_inc.wgsl?raw';
 import lmTraceIncSource from '../wgsl/lm_trace_inc.wgsl?raw';
+import lmParamsIncSource from '../wgsl/lm_params_inc.wgsl?raw';
+import lmDirectLightIncSource from '../wgsl/lm_direct_light_inc.wgsl?raw';
 import lmDilateSource from '../wgsl/lm_dilate.wgsl?raw';
+import lmPrimarySource from '../wgsl/lm_primary.wgsl?raw';
 import lmRasterSource from '../wgsl/lm_raster.wgsl?raw';
 import lmUnoccludeSource from '../wgsl/lm_unocclude.wgsl?raw';
 
@@ -21,6 +24,8 @@ import lmUnoccludeSource from '../wgsl/lm_unocclude.wgsl?raw';
 const INCLUDES: Record<string, string> = {
   'lm_common_inc.wgsl': lmCommonIncSource,
   'lm_trace_inc.wgsl': lmTraceIncSource,
+  'lm_params_inc.wgsl': lmParamsIncSource,
+  'lm_direct_light_inc.wgsl': lmDirectLightIncSource,
 };
 
 /** Matches `#include "name.wgsl"` lines (same rule as tools/wgsl-check). */
@@ -64,11 +69,20 @@ export const lmCommonInc = lmCommonIncSource;
 /** Shared ray-traversal core (`ray_hits_triangle`, `ray_box_test`, `trace_ray`). Not a kernel. */
 export const lmTraceInc = lmTraceIncSource;
 
+/** Shared compute `Params` push constant (group 2, ADR-0003). Not a kernel. */
+export const lmParamsInc = lmParamsIncSource;
+
+/** Shared direct-light tracing (`trace_direct_light`, RNG, sample disks). Not a kernel. */
+export const lmDirectLightInc = lmDirectLightIncSource;
+
 /** G-buffer raster kernel (split pass A/B + edge expansion), render pipelines. */
 export const lmRaster = resolveIncludes(lmRasterSource);
 
 /** Un-occlude kernel (MODE_UNOCCLUDE), compute 8×8. */
 export const lmUnocclude = resolveIncludes(lmUnoccludeSource);
+
+/** Direct-light kernel (MODE_DIRECT_LIGHT), compute 8×8. */
+export const lmPrimary = resolveIncludes(lmPrimarySource);
 
 /** Dilate kernel (MODE_DILATE), compute 8×8 — the reference port. */
 export const lmDilate = resolveIncludes(lmDilateSource);
