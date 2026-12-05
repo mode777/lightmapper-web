@@ -7,20 +7,23 @@ import {
   STRUCT_SIZES,
   TEXTURE_USAGE,
   assertSpecConstants,
+  BakeScene,
+  bakeDirectLight,
   bakeGBuffer,
   cullModeValue,
   envTransform12,
   lightmapImageSize,
-  BakeScene,
 } from '../src/index.js';
 import { GpuResourceRegistry } from '../src/driver/registry.js';
 import { ParamsRing } from '../src/driver/params-ring.js';
 import { align256 } from '../src/driver/readback.js';
+import { fakeDevice, quadScene, withOwnedDevice } from './helpers/fake-gpu.js';
 
 /**
  * Unit tests for the GPU-free parts of the M2 driver skeleton: pure helpers
  * that feed GPU buffers (wire format / truncation quirks) and the ring /
- * registry bookkeeping, exercised against a minimal fake GPUDevice.
+ * registry bookkeeping, exercised against a minimal fake GPUDevice
+ * (test/helpers/fake-gpu.ts). The M3 additions live in m3-driver.test.ts.
  */
 
 describe('driver pure helpers', () => {
@@ -77,44 +80,6 @@ describe('driver pure helpers', () => {
     }
   });
 });
-
-/* ------------------------------------------------------------------ */
-/* Minimal fake device: only what the ring / registry touch.           */
-/* ------------------------------------------------------------------ */
-
-interface FakeGpuObject {
-  destroyed: number;
-}
-
-/** A tracked fake GPU object whose destroy() bumps its own counter. */
-function fakeObject(list: FakeGpuObject[]): FakeGpuObject & { destroy: () => void } {
-  const obj: FakeGpuObject = { destroyed: 0 };
-  list.push(obj);
-  return Object.assign(obj, { destroy: () => void obj.destroyed++ });
-}
-
-function fakeDevice(): {
-  device: GPUDevice;
-  buffers: FakeGpuObject[];
-  textures: FakeGpuObject[];
-  writes: Array<{ size: number; offset: number }>;
-} {
-  const buffers: FakeGpuObject[] = [];
-  const textures: FakeGpuObject[] = [];
-  const writes: Array<{ size: number; offset: number }> = [];
-  const device = {
-    createBuffer: () => fakeObject(buffers),
-    createTexture: () => fakeObject(textures),
-    limits: { maxTextureDimension2D: 8192 },
-    lost: new Promise<never>(() => undefined),
-    queue: {
-      writeBuffer: (_buffer: unknown, offset: number, data: unknown, _dataOffset?: number, size?: number) => {
-        writes.push({ offset, size: size ?? (data as ArrayBuffer).byteLength });
-      },
-    },
-  } as unknown as GPUDevice;
-  return { device, buffers, textures, writes };
-}
 
 describe('ParamsRing (ADR-0003)', () => {
   it('hands out 256-byte-aligned dynamic offsets and writes whole slots', () => {
@@ -209,93 +174,65 @@ describe('GpuResourceRegistry', () => {
 });
 
 /* ------------------------------------------------------------------ */
-/* bakeGBuffer: typed failures before any GPU work                     */
+/* Bake entry points: typed failures and cancellation before any GPU work */
 /* ------------------------------------------------------------------ */
 
-function quadScene(extra: { lightmapSizeHint?: [number, number] } = {}): BakeScene {
-  const scene = new BakeScene();
-  scene.addMesh({
-    positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0]),
-    // Godot winding: clockwise from +z.
-    indices: new Uint32Array([0, 2, 1, 1, 2, 3]),
-    uv2: new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]),
-    ...extra,
+/** Both entry points share the CPU stages, hence the same failure contract. */
+const ENTRY_POINTS = [
+  ['bakeGBuffer', bakeGBuffer],
+  ['bakeDirectLight', bakeDirectLight],
+] as const;
+
+for (const [name, bake] of ENTRY_POINTS) {
+  describe(`${name} — typed failures and cancellation`, () => {
+    it('rejects empty scenes and meshes without uv2', async () => {
+      expect(await bake(new BakeScene(), {})).toEqual({ ok: false, error: 'noMeshes' });
+      const scene = new BakeScene();
+      scene.addMesh({ positions: new Float32Array(9) });
+      expect(await bake(scene, {})).toEqual({ ok: false, error: 'meshMissingUv2' });
+    });
+
+    it('fails with lightmapTooSmall where Godot fails (BAKE_ERROR_LIGHTMAP_TOO_SMALL)', async () => {
+      const result = await bake(quadScene({ lightmapSizeHint: [2, 2] }), { supersampling: 0.4 });
+      expect(result).toEqual({ ok: false, error: 'lightmapTooSmall' });
+    });
+
+    it('cancellation resolves to { aborted } instead of rejecting', async () => {
+      const { device } = fakeDevice();
+      const steps: string[] = [];
+      // Abort at the very first step…
+      expect(
+        await bake(quadScene(), { device, onProgress: (_f, message) => (steps.push(message), false) }),
+      ).toEqual({ ok: false, error: 'aborted' });
+      expect(steps).toEqual(['Determining optimal atlas size']);
+      // …and at the second.
+      let calls = 0;
+      expect(await bake(quadScene(), { device, onProgress: () => ++calls <= 1 })).toEqual({
+        ok: false,
+        error: 'aborted',
+      });
+    });
+
+    it('frees a device it created when the bake is cancelled', async () => {
+      await withOwnedDevice(async (owned) => {
+        for (const abortAt of [1, 2]) {
+          owned.destroyed = 0;
+          let calls = 0;
+          const result = await bake(quadScene(), { onProgress: () => ++calls <= abortAt });
+          expect(result).toEqual({ ok: false, error: 'aborted' });
+          expect(owned.destroyed, `device freed when aborting at step ${abortAt}`).toBe(1);
+        }
+      });
+    });
+
+    it('frees a device it created on a typed failure (atlas does not fit)', async () => {
+      await withOwnedDevice(async (owned) => {
+        // A 128² lightmap needs a 256² atlas (padding + power-of-two), which
+        // exceeds atlasMaxSize 64 — a plain `return` path, not an exception.
+        const result = await bake(quadScene({ lightmapSizeHint: [128, 128] }), { atlasMaxSize: 64 });
+        expect(result).toEqual({ ok: false, error: 'textureExceedsMaxSize' });
+        expect(owned.destroyed).toBe(1);
+      });
+    });
   });
-  return scene;
 }
-
-describe('bakeGBuffer — typed failures and cancellation', () => {
-  it('rejects empty scenes and meshes without uv2', async () => {
-    expect(await bakeGBuffer(new BakeScene(), {})).toEqual({ ok: false, error: 'noMeshes' });
-    const scene = new BakeScene();
-    scene.addMesh({ positions: new Float32Array(9) });
-    expect(await bakeGBuffer(scene, {})).toEqual({ ok: false, error: 'meshMissingUv2' });
-  });
-
-  it('fails with lightmapTooSmall where Godot fails (BAKE_ERROR_LIGHTMAP_TOO_SMALL)', async () => {
-    const result = await bakeGBuffer(quadScene({ lightmapSizeHint: [2, 2] }), { supersampling: 0.4 });
-    expect(result).toEqual({ ok: false, error: 'lightmapTooSmall' });
-  });
-
-  it('cancellation resolves to { aborted } instead of rejecting', async () => {
-    const { device } = fakeDevice();
-    const steps: string[] = [];
-    // Abort at the very first step…
-    expect(
-      await bakeGBuffer(quadScene(), { device, onProgress: (_f, message) => (steps.push(message), false) }),
-    ).toEqual({ ok: false, error: 'aborted' });
-    expect(steps).toEqual(['Determining optimal atlas size']);
-    // …and at the second.
-    let calls = 0;
-    expect(await bakeGBuffer(quadScene(), { device, onProgress: () => ++calls <= 1 })).toEqual({
-      ok: false,
-      error: 'aborted',
-    });
-  });
-
-  // Node ≥ 21 has a `navigator` object without WebGPU: stub navigator.gpu so
-  // the bake "creates" a device it owns, and watch when it destroys it.
-  function withOwnedDevice(run: (owned: { destroyed: number }) => Promise<void>): Promise<void> {
-    const nav = globalThis.navigator as unknown as { gpu?: unknown };
-    if (nav === undefined || navigator.gpu !== undefined) {
-      return Promise.resolve(); // nothing to stub
-    }
-    const owned = { destroyed: 0 };
-    const device = {
-      destroy: () => void owned.destroyed++,
-      limits: { maxTextureDimension2D: 8192 },
-      lost: new Promise<never>(() => undefined),
-    };
-    Object.defineProperty(navigator, 'gpu', {
-      configurable: true,
-      value: {
-        requestAdapter: async () => ({ requestDevice: async () => device, info: {}, features: new Set() }),
-      },
-    });
-    return run(owned).finally(() => {
-      Object.defineProperty(navigator, 'gpu', { configurable: true, value: undefined });
-    });
-  }
-
-  it('frees a device it created when the bake is cancelled', async () => {
-    await withOwnedDevice(async (owned) => {
-      for (const abortAt of [1, 2]) {
-        owned.destroyed = 0;
-        let calls = 0;
-        const result = await bakeGBuffer(quadScene(), { onProgress: () => ++calls <= abortAt });
-        expect(result).toEqual({ ok: false, error: 'aborted' });
-        expect(owned.destroyed, `device freed when aborting at step ${abortAt}`).toBe(1);
-      }
-    });
-  });
-
-  it('frees a device it created on a typed failure (atlas does not fit)', async () => {
-    await withOwnedDevice(async (owned) => {
-      // A 128² lightmap needs a 256² atlas (padding + power-of-two), which
-      // exceeds atlasMaxSize 64 — a plain `return` path, not an exception.
-      const result = await bakeGBuffer(quadScene({ lightmapSizeHint: [128, 128] }), { atlasMaxSize: 64 });
-      expect(result).toEqual({ ok: false, error: 'textureExceedsMaxSize' });
-      expect(owned.destroyed).toBe(1);
-    });
-  });
-});

@@ -1,0 +1,312 @@
+import { BakeScene } from '../../src/index.js';
+import { createAccelerationStructures } from '../../src/accel/accel.js';
+import type { AccelRequestMessage, AccelResponseMessage } from '../../src/accel/worker.js';
+
+/**
+ * Test doubles shared by the driver tests (node, no WebGPU globals).
+ */
+
+export interface FakeGpuObject {
+  destroyed: number;
+}
+
+/** A tracked fake GPU object whose destroy() bumps its own counter. */
+export function fakeObject(list: FakeGpuObject[]): FakeGpuObject & { destroy: () => void } {
+  const obj: FakeGpuObject = { destroyed: 0 };
+  list.push(obj);
+  return Object.assign(obj, { destroy: () => void obj.destroyed++ });
+}
+
+/** The minimal fake the ring / registry touch. */
+export function fakeDevice(): {
+  device: GPUDevice;
+  buffers: FakeGpuObject[];
+  textures: FakeGpuObject[];
+  writes: Array<{ size: number; offset: number }>;
+} {
+  const buffers: FakeGpuObject[] = [];
+  const textures: FakeGpuObject[] = [];
+  const writes: Array<{ size: number; offset: number }> = [];
+  const device = {
+    createBuffer: () => fakeObject(buffers),
+    createTexture: () => fakeObject(textures),
+    limits: { maxTextureDimension2D: 8192 },
+    lost: new Promise<never>(() => undefined),
+    queue: {
+      writeBuffer: (_buffer: unknown, offset: number, data: unknown, _dataOffset?: number, size?: number) => {
+        writes.push({ offset, size: size ?? (data as ArrayBuffer).byteLength });
+      },
+    },
+  } as unknown as GPUDevice;
+  return { device, buffers, textures, writes };
+}
+
+/* ------------------------------------------------------------------ */
+/* Recording fake: enough GPUDevice to run the real driver code paths   */
+/* ------------------------------------------------------------------ */
+
+export type FakeLogEntry =
+  | { t: 'scope'; action: 'push' | 'pop' }
+  | { t: 'write'; offset: number; /** First 32 bytes of the write (a `Params` struct fits). */ head: Uint8Array }
+  | { t: 'bind'; pass: 'compute' | 'render'; group: number; dynamic: number | undefined }
+  | { t: 'dispatch'; encoder: string | undefined; x: number; y: number }
+  | { t: 'draw'; count: number }
+  | { t: 'copy' } // readback copyTextureToBuffer
+  | { t: 'submit'; encoder: string | undefined }
+  | { t: 'workDone' };
+
+export interface FakeObject extends FakeGpuObject {
+  descriptor?: unknown;
+}
+
+export interface FakeTexture extends FakeObject {
+  descriptor: GPUTextureDescriptor;
+  width: number;
+  height: number;
+  createView(view?: GPUTextureViewDescriptor): GPUTextureView & { texture: FakeTexture; view: GPUTextureViewDescriptor | undefined };
+}
+
+export interface FakeBuffer extends FakeObject {
+  descriptor: GPUBufferDescriptor;
+  mapAsync(mode: GPUMapModeFlags): Promise<undefined>;
+  getMappedRange(): ArrayBuffer;
+  unmap(): void;
+}
+
+export interface FakeGpuRecorder {
+  device: GPUDevice;
+  /** Every texture and buffer the bake created (registry-tracked or staging). */
+  objects: FakeObject[];
+  log: FakeLogEntry[];
+  /** Textures by creation order. */
+  textures: FakeTexture[];
+  /** Bind group layouts / bind groups / pipelines / shader modules in creation order. */
+  bindGroupLayouts: GPUBindGroupLayoutDescriptor[];
+  bindGroups: GPUBindGroupDescriptor[];
+  pipelines: Array<GPURenderPipelineDescriptor | GPUComputePipelineDescriptor>;
+  /** Current device error-scope stack depth. */
+  scopeDepth(): number;
+  /** How often `device.destroy()` was called. */
+  deviceDestroyed(): number;
+  /** The next `popErrorScope` reports a validation error with this message. */
+  failNextScope(message: string): void;
+  /** Resolve `device.lost`; subsequent `onSubmittedWorkDone()` calls reject. */
+  loseDevice(): void;
+  /** Let an abandoned stage unwind (device-lost races leave one running). */
+  settle(): Promise<void>;
+}
+
+/**
+ * A permissive stand-in for a WebGPU device: every call the driver makes
+ * exists and is recorded; nothing computes. Readbacks come back as zeros.
+ */
+export function recordingDevice(): FakeGpuRecorder {
+  const objects: FakeObject[] = [];
+  const textures: FakeTexture[] = [];
+  const log: FakeLogEntry[] = [];
+  const bindGroupLayouts: GPUBindGroupLayoutDescriptor[] = [];
+  const bindGroups: GPUBindGroupDescriptor[] = [];
+  const pipelines: Array<GPURenderPipelineDescriptor | GPUComputePipelineDescriptor> = [];
+  let scopeDepth = 0;
+  let pendingError: string | null = null;
+  let lost = false;
+  const destroyCount = { count: 0 };
+  let resolveLost: (info: GPUDeviceLostInfo) => void = () => undefined;
+  const lostPromise = new Promise<GPUDeviceLostInfo>((resolve) => {
+    resolveLost = resolve;
+  });
+
+  const track = <T extends FakeObject>(descriptor: unknown): T => {
+    const obj = fakeObject(objects) as unknown as T;
+    obj.descriptor = descriptor;
+    return obj;
+  };
+
+  const makePass = (kind: 'compute' | 'render', encoderLabel: string | undefined) => ({
+    setPipeline: () => undefined,
+    setBindGroup: (index: number, _bindGroup: unknown, dynamicOffsets?: number[]) => {
+      log.push({ t: 'bind', pass: kind, group: index, dynamic: dynamicOffsets?.[0] });
+    },
+    dispatchWorkgroups: (x: number, y = 1) => log.push({ t: 'dispatch', encoder: encoderLabel, x, y }),
+    draw: (count: number) => log.push({ t: 'draw', count }),
+    end: () => undefined,
+  });
+
+  const device = {
+    pushErrorScope: () => {
+      scopeDepth++;
+      log.push({ t: 'scope', action: 'push' });
+    },
+    popErrorScope: async () => {
+      scopeDepth--;
+      log.push({ t: 'scope', action: 'pop' });
+      const message = pendingError;
+      pendingError = null;
+      return message === null ? null : { message };
+    },
+    createTexture: (descriptor: GPUTextureDescriptor): FakeTexture => {
+      const texture = track<FakeTexture>(descriptor);
+      texture.descriptor = descriptor;
+      const size = descriptor.size as GPUExtent3DDict;
+      texture.width = size.width ?? 0;
+      texture.height = size.height ?? 0;
+      texture.createView = (view?: GPUTextureViewDescriptor) =>
+        ({ texture, view }) as unknown as GPUTextureView & { texture: FakeTexture; view: GPUTextureViewDescriptor | undefined };
+      textures.push(texture);
+      return texture;
+    },
+    createBuffer: (descriptor: GPUBufferDescriptor): FakeBuffer => {
+      const buffer = track<FakeBuffer>(descriptor);
+      buffer.descriptor = descriptor;
+      buffer.mapAsync = async () => undefined;
+      buffer.getMappedRange = () => new ArrayBuffer(descriptor.size);
+      buffer.unmap = () => undefined;
+      return buffer;
+    },
+    createSampler: (descriptor?: GPUSamplerDescriptor) => ({ descriptor }),
+    createBindGroupLayout: (descriptor: GPUBindGroupLayoutDescriptor) => {
+      bindGroupLayouts.push(descriptor);
+      return { descriptor } as unknown as GPUBindGroupLayout;
+    },
+    createBindGroup: (descriptor: GPUBindGroupDescriptor) => {
+      bindGroups.push(descriptor);
+      return { descriptor } as unknown as GPUBindGroup;
+    },
+    createPipelineLayout: (descriptor: GPUPipelineLayoutDescriptor) => ({ descriptor }) as unknown as GPUPipelineLayout,
+    createShaderModule: (descriptor: GPUShaderModuleDescriptor) => ({ descriptor }) as unknown as GPUShaderModule,
+    createRenderPipeline: (descriptor: GPURenderPipelineDescriptor) => {
+      pipelines.push(descriptor);
+      return { descriptor } as unknown as GPURenderPipeline;
+    },
+    createComputePipeline: (descriptor: GPUComputePipelineDescriptor) => {
+      pipelines.push(descriptor);
+      return { descriptor } as unknown as GPUComputePipeline;
+    },
+    createCommandEncoder: (descriptor?: GPUCommandEncoderDescriptor) => {
+      const encoderLabel = descriptor?.label;
+      return {
+        beginComputePass: () => makePass('compute', encoderLabel),
+        beginRenderPass: () => makePass('render', encoderLabel),
+        copyTextureToBuffer: () => log.push({ t: 'copy' }),
+        finish: () => ({ encoder: encoderLabel }),
+      };
+    },
+    queue: {
+      writeBuffer: (_buffer: unknown, offset: number, data: ArrayBufferView | ArrayBuffer, dataOffset?: number, size?: number) => {
+        const view = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+        const start = dataOffset ?? 0;
+        const head = view.slice(start, start + Math.min(32, size ?? view.byteLength - start));
+        log.push({ t: 'write', offset, head });
+      },
+      writeTexture: () => undefined,
+      submit: (buffers: Array<{ encoder?: string }>) => {
+        log.push({ t: 'submit', encoder: buffers[0]?.encoder });
+      },
+      onSubmittedWorkDone: async () => {
+        log.push({ t: 'workDone' });
+        if (lost) throw new Error('device lost');
+      },
+    },
+    limits: { maxTextureDimension2D: 8192 },
+    lost: lostPromise,
+    destroy: () => {
+      destroyCount.count++;
+    },
+  } as unknown as GPUDevice;
+
+  return {
+    device,
+    objects,
+    log,
+    textures,
+    bindGroupLayouts,
+    bindGroups,
+    pipelines,
+    scopeDepth: () => scopeDepth,
+    /** How often `device.destroy()` was called. */
+    deviceDestroyed: () => destroyCount.count,
+    failNextScope: (message) => {
+      pendingError = message;
+    },
+    loseDevice: () => {
+      lost = true;
+      resolveLost({ reason: 'unknown', message: 'fake device lost' } as GPUDeviceLostInfo);
+    },
+    settle: async () => {
+      for (let i = 0; i < 50 && scopeDepth > 0; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+    },
+  };
+}
+
+/** One textured quad in the xy plane with explicit UV2. */
+export function quadScene(extra: { lightmapSizeHint?: [number, number] } = {}): BakeScene {
+  const scene = new BakeScene();
+  scene.addMesh({
+    positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0]),
+    // Godot winding: clockwise from +z.
+    indices: new Uint32Array([0, 2, 1, 1, 2, 3]),
+    uv2: new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]),
+    ...extra,
+  });
+  return scene;
+}
+
+/**
+ * Make `navigator.gpu` hand out a fake adapter/device so a bake "creates" a
+ * device it owns; `run` can then watch when the bake destroys it. Only does
+ * something where node exposes a `navigator` without WebGPU (node ≥ 21).
+ */
+export function withOwnedDevice(run: (owned: { destroyed: number }) => Promise<void>): Promise<void> {
+  const nav = globalThis.navigator as unknown as { gpu?: unknown };
+  if (nav === undefined || navigator.gpu !== undefined) {
+    return Promise.resolve(); // nothing to stub
+  }
+  const owned = { destroyed: 0 };
+  const device = {
+    destroy: () => void owned.destroyed++,
+    limits: { maxTextureDimension2D: 8192 },
+    lost: new Promise<never>(() => undefined),
+  };
+  Object.defineProperty(navigator, 'gpu', {
+    configurable: true,
+    value: {
+      requestAdapter: async () => ({ requestDevice: async () => device, info: {}, features: new Set() }),
+    },
+  });
+  return run(owned).finally(() => {
+    Object.defineProperty(navigator, 'gpu', { configurable: true, value: undefined });
+  });
+}
+
+/** Replace the acceleration-structure worker with an inline build (same port, main thread). */
+export function withFakeAccelWorker(run: () => Promise<void>): Promise<void> {
+  const g = globalThis as unknown as { Worker?: unknown };
+  const previous = g.Worker;
+  class FakeWorker {
+    private onMessage?: (event: MessageEvent<AccelResponseMessage>) => void;
+    addEventListener(type: string, handler: (event: MessageEvent<AccelResponseMessage>) => void): void {
+      if (type === 'message') this.onMessage = handler;
+    }
+    postMessage(request: AccelRequestMessage): void {
+      const result = createAccelerationStructures(
+        request.meshes,
+        request.atlasSize,
+        request.atlasSlices,
+        request.probePositions,
+        request.gridSize,
+        request.clusterSize,
+      );
+      queueMicrotask(() =>
+        this.onMessage?.({ data: { type: 'result', id: request.id, result } } as MessageEvent<AccelResponseMessage>),
+      );
+    }
+    terminate(): void {}
+  }
+  g.Worker = FakeWorker;
+  return run().finally(() => {
+    if (previous === undefined) delete g.Worker;
+    else g.Worker = previous;
+  });
+}

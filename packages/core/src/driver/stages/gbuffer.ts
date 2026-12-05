@@ -5,9 +5,10 @@
  *   the UNOCCLUDE compute dispatch (`lm_compute.glsl` version `unocclude`).
  *
  * Provenance: godot/modules/lightmapper_rd/lightmapper_rd.cpp @
- * 67421f36e5069e62573c44beb8dd2f8f91e065b0 — texture creation block,
- * `base_uniforms` assembly, `_raster_geometry` (pipeline/draw-list flow,
- * per-slice push constants), unocclude pipeline + dispatch loop.
+ * 67421f36e5069e62573c44beb8dd2f8f91e065b0 — `_raster_geometry`
+ * (pipeline/draw-list flow, per-slice push constants), unocclude pipeline +
+ * dispatch loop. Textures, buffers and the base set come from the shared
+ * per-bake state (driver/gpu-bake.ts).
  * License: MIT (Godot Engine contributors; see NOTICE.md)
  *
  * Faithfulness notes (deltas are ADR'd):
@@ -29,123 +30,67 @@
  *  - Ordering: Godot ends the draw list, then begins the compute list —
  *    "no barrier, let them run all together" per slice. WebGPU's automatic
  *    pass-ordering handles the render→compute dependency in one submit.
+ *
+ * WebGPU validation errors do NOT throw — invalid commands become silent
+ * no-ops — so the whole stage runs inside a validation error scope and the
+ * first GPU error rejects (driver/error-scope.ts). Resources are tracked by
+ * the bake's registry; the orchestrator frees them.
  */
 
 import { lmRaster, lmUnocclude } from '@lightmapper/shaders';
-import { createBaseBindGroup, createBaseBindGroupLayout, createBaseSamplers, createParamsBindGroup } from '../bind-groups.js';
-import { ParamsRing } from '../params-ring.js';
-import { BUFFER_USAGE, SHADER_STAGE, TEXTURE_USAGE } from '../gpu-constants.js';
+import { SHADER_STAGE, TEXTURE_USAGE } from '../gpu-constants.js';
+import type { GpuBake } from '../gpu-bake.js';
+import { withGpuValidation } from '../error-scope.js';
 import { readbackSlice, type ReadbackImage16F, type ReadbackImage32F } from '../readback.js';
-import { GpuResourceRegistry } from '../registry.js';
-import { STRUCT_SIZES, writeBakeParameters, writeParams, writeRasterPushConstant, type GpuBakeParameters } from '../../layout/structs.js';
-import type { ClusterData } from '../../accel/accel.js';
-import type { AccelStructures } from '../../accel/accel.js';
+import { STRUCT_SIZES, writeParams, writeRasterPushConstant } from '../../layout/structs.js';
 
-/** Everything the GPU stages need (packed by the bake orchestrator). */
-export interface GBufferStageInputs {
-  accel: AccelStructures;
-  /** Merged cluster indices + AABBs (ADR-0005) with its AABB element offset. */
-  clusterData: ClusterData;
-  /** Packed `Light[]` bytes (scene/lights.ts `packLightsBuffer`). */
-  lightsBytes: ArrayBuffer;
-  /** Packed vec4 probe positions, or null (a 16 B dummy is uploaded). */
-  probesBytes: ArrayBuffer | null;
-  /** Fully populated BakeParameters (world_size, to_cell_*, grid_size…). */
-  bakeParameters: GpuBakeParameters;
-  atlasSize: [number, number];
-  atlasSlices: number;
-  /** Atlas-assembled albedo slices (atlas/blit.ts), rgba8 per slice. */
-  albedoSlices: Uint8Array<ArrayBuffer>[];
-  /** Atlas-assembled emission slices, rgbah words per slice. */
-  emissionSlices: Uint16Array<ArrayBuffer>[];
+export interface GBufferStageOptions {
   /** `push_constant.denoiser_range` value (Godot: `useDenoiser ? range : 1`). */
   denoiserRange: number;
+  /**
+   * Read the G-buffer atlases back (`DEBUG_TEXTURES` `1_position_*`,
+   * `1_normal_*`, `1_unocclude_*`). Later stages only need the textures, so
+   * a full bake skips the readbacks.
+   */
+  readback: boolean;
+}
+
+/** The canonical post-unocclude G-buffer textures (sampled by the primary pass). */
+export interface GBufferTextures {
+  /** rgba32float: xyz = world position, w = coverage (1 = filled). */
+  position: GPUTexture;
+  /** rgba16float: xyz = interpolated vertex normal, w = 1. */
+  normal: GPUTexture;
+  /** rgba32float: r = un-occlusion mask (1 = the position was pushed out). */
+  unocclude: GPUTexture;
 }
 
 export interface GBufferStageOutputs {
-  /** Position atlas per slice (rgba32f; alpha = coverage, 1 = filled). */
-  position: ReadbackImage32F[];
-  /** Unocclude mask per slice (rgba32f; r = mask after the kernel). */
-  unocclude: ReadbackImage32F[];
-  /** Normal atlas per slice (rgbah words — Godot's `1_normal_*.exr` form). */
-  normal: ReadbackImage16F[];
-  /** Live G-buffer textures (for later stages: primary samples them in M3). */
-  textures: {
-    position: GPUTexture;
-    normal: GPUTexture;
-    unocclude: GPUTexture;
-  };
-  /** Destroy every resource this stage created. */
-  destroy: () => void;
+  /** Position atlas per slice (rgba32f; alpha = coverage, 1 = filled); null unless `readback`. */
+  position: ReadbackImage32F[] | null;
+  /** Unocclude mask per slice (rgba32f; r = mask after the kernel); null unless `readback`. */
+  unocclude: ReadbackImage32F[] | null;
+  /** Normal atlas per slice (rgbah words — Godot's `1_normal_*.exr` form); null unless `readback`. */
+  normal: ReadbackImage16F[] | null;
+  /** Live G-buffer textures for the later stages (the primary pass samples them). */
+  textures: GBufferTextures;
 }
 
 /**
  * Run the M2 G-buffer stages (raster split A/B + edge expansion + unocclude).
- *
- * WebGPU validation errors do NOT throw — invalid commands become silent
- * no-ops — so the whole stage runs inside a validation error scope and the
- * first GPU error rejects. A failed stage frees every resource it created
- * and balances the error-scope stack: the bake may be running on a
- * caller-owned device, where nothing else would clean up after it.
+ * Rejects on the first GPU validation error; the orchestrator frees the
+ * bake's resources.
  */
-export async function runGBufferStage(
-  device: GPUDevice,
-  inputs: GBufferStageInputs,
-): Promise<GBufferStageOutputs> {
-  const registry = new GpuResourceRegistry(device);
-  device.pushErrorScope('validation');
-  try {
-    const outputs = await gbufferStageBody(device, registry, inputs);
-    const validationError = await device.popErrorScope();
-    if (validationError !== null) {
-      throw new Error(`G-buffer stage GPU validation error: ${validationError.message}`);
-    }
-    return outputs;
-  } catch (error) {
-    registry.destroyAll();
-    // The pop above may not have run; an unmatched push would corrupt the
-    // device's error-scope stack (popping an empty stack just rejects).
-    await device.popErrorScope().catch(() => undefined);
-    throw error;
-  }
+export function runGBufferStage(gpu: GpuBake, options: GBufferStageOptions): Promise<GBufferStageOutputs> {
+  return withGpuValidation(gpu.device, 'G-buffer stage', () => gbufferStageBody(gpu, options));
 }
 
-async function gbufferStageBody(
-  device: GPUDevice,
-  registry: GpuResourceRegistry,
-  inputs: GBufferStageInputs,
-): Promise<GBufferStageOutputs> {
-  const [width, height] = inputs.atlasSize;
-  const slices = inputs.atlasSlices;
+async function gbufferStageBody(gpu: GpuBake, options: GBufferStageOptions): Promise<GBufferStageOutputs> {
+  const { device, registry } = gpu;
+  const [width, height] = gpu.atlasSize;
+  const slices = gpu.atlasSlices;
 
-  /* --- textures ------------------------------------------------------ */
-
-  const albedoTex = registry.texture({
-    label: 'lightmapper-albedo',
-    size: { width, height, depthOrArrayLayers: slices },
-    format: 'rgba8unorm',
-    usage: TEXTURE_USAGE.TEXTURE_BINDING | TEXTURE_USAGE.COPY_DST,
-  });
-  const emissionTex = registry.texture({
-    label: 'lightmapper-emission',
-    size: { width, height, depthOrArrayLayers: slices },
-    format: 'rgba16float',
-    usage: TEXTURE_USAGE.TEXTURE_BINDING | TEXTURE_USAGE.COPY_DST,
-  });
-  for (let i = 0; i < slices; i++) {
-    device.queue.writeTexture(
-      { texture: albedoTex, origin: { x: 0, y: 0, z: i } },
-      inputs.albedoSlices[i],
-      { bytesPerRow: width * 4, rowsPerImage: height },
-      { width, height, depthOrArrayLayers: 1 },
-    );
-    device.queue.writeTexture(
-      { texture: emissionTex, origin: { x: 0, y: 0, z: i } },
-      inputs.emissionSlices[i],
-      { bytesPerRow: width * 8, rowsPerImage: height },
-      { width, height, depthOrArrayLayers: 1 },
-    );
-  }
+  /* --- raster targets -------------------------------------------------- */
 
   // "this will be rastered to" — usage mirrors Godot's texture block.
   const rasterUsage =
@@ -176,92 +121,7 @@ async function gbufferStageBody(
     usage: TEXTURE_USAGE.RENDER_ATTACHMENT,
   });
 
-  /* --- buffers ------------------------------------------------------- */
-
-  const bakeParamsBytes = new ArrayBuffer(STRUCT_SIZES.bakeParameters);
-  writeBakeParameters(new DataView(bakeParamsBytes), 0, inputs.bakeParameters);
-
-  const storage = BUFFER_USAGE.STORAGE | BUFFER_USAGE.COPY_DST;
-  const bakeParamsBuffer = registry.bufferWithData(
-    { label: 'lightmapper-bake-params', size: STRUCT_SIZES.bakeParameters, usage: BUFFER_USAGE.UNIFORM | BUFFER_USAGE.COPY_DST },
-    bakeParamsBytes,
-  );
-  const verticesBuffer = registry.bufferWithData(
-    { label: 'lightmapper-vertices', size: inputs.accel.vertices.byteLength, usage: storage },
-    inputs.accel.vertices,
-  );
-  const trianglesBuffer = registry.bufferWithData(
-    { label: 'lightmapper-triangles', size: inputs.accel.triangles.byteLength, usage: storage },
-    inputs.accel.triangles,
-  );
-  const triangleIndicesBuffer = registry.bufferWithData(
-    { label: 'lightmapper-triangle-indices', size: inputs.accel.triangleIndices.byteLength, usage: storage },
-    inputs.accel.triangleIndices,
-  );
-  const lightsBuffer = registry.bufferWithData(
-    { label: 'lightmapper-lights', size: inputs.lightsBytes.byteLength, usage: storage },
-    inputs.lightsBytes,
-  );
-  const seamsBuffer = registry.bufferWithData(
-    { label: 'lightmapper-seams', size: inputs.accel.seams.byteLength, usage: storage },
-    inputs.accel.seams,
-  );
-  // Probes may be empty — WebGPU buffers must be non-zero sized.
-  const probesBytes = inputs.probesBytes ?? new ArrayBuffer(16);
-  const probesBuffer = registry.bufferWithData(
-    { label: 'lightmapper-probes', size: Math.max(16, probesBytes.byteLength), usage: storage },
-    probesBytes,
-  );
-  const clusterDataBuffer = registry.bufferWithData(
-    { label: 'lightmapper-cluster-data', size: inputs.clusterData.buffer.byteLength, usage: storage },
-    inputs.clusterData.buffer,
-  );
-
-  // Grid texture (rg32uint, grid_size³). The dense grid data is only
-  // uploadable when a row is 256 B aligned (grid_size 128 → 1024 B rows;
-  // other sizes would need padded staging buffers).
-  if ((inputs.accel.gridSize * 8) % 256 !== 0) {
-    throw new Error(
-      `runGBufferStage: grid_size ${inputs.accel.gridSize} rows are not 256 B aligned for upload`,
-    );
-  }
-  const gridTex = registry.texture({
-    label: 'lightmapper-grid',
-    dimension: '3d',
-    size: { width: inputs.accel.gridSize, height: inputs.accel.gridSize, depthOrArrayLayers: inputs.accel.gridSize },
-    format: 'rg32uint',
-    usage: TEXTURE_USAGE.TEXTURE_BINDING | TEXTURE_USAGE.COPY_DST,
-  });
-  device.queue.writeTexture(
-    { texture: gridTex },
-    inputs.accel.grid,
-    { bytesPerRow: inputs.accel.gridSize * 8, rowsPerImage: inputs.accel.gridSize },
-    { width: inputs.accel.gridSize, height: inputs.accel.gridSize, depthOrArrayLayers: inputs.accel.gridSize },
-  );
-
-  /* --- bind groups / pipelines ---------------------------------------- */
-
-  const baseLayout = createBaseBindGroupLayout(device);
-  const samplers = createBaseSamplers(device);
-  const baseBindGroup = createBaseBindGroup(device, baseLayout, {
-    bakeParams: bakeParamsBuffer,
-    vertices: verticesBuffer,
-    triangles: trianglesBuffer,
-    triangleIndices: triangleIndicesBuffer,
-    lights: lightsBuffer,
-    seams: seamsBuffer,
-    probes: probesBuffer,
-    grid: gridTex,
-    albedo: albedoTex,
-    emission: emissionTex,
-    clusterData: clusterDataBuffer,
-  }, samplers);
-
-  // Two params writes per slice (raster + unocclude), all consumed by the
-  // single submit below — the ring must hold all of them (the default 256
-  // slots would only cover 128 slices; ParamsRing throws rather than wrap).
-  const ring = new ParamsRing(device, Math.max(256, 2 * slices), registry);
-  const { layout: paramsLayout, bindGroup: paramsBindGroup } = createParamsBindGroup(device, ring);
+  /* --- pipelines -------------------------------------------------------- */
 
   const rasterModule = device.createShaderModule({ label: 'lm_raster', code: lmRaster });
   const depthStencil: GPUDepthStencilState = {
@@ -276,7 +136,7 @@ async function gbufferStageBody(
   const emptyLayout = device.createBindGroupLayout({ label: 'lightmapper-empty-g1', entries: [] });
   const emptyBindGroup = device.createBindGroup({ label: 'lightmapper-empty-g1', layout: emptyLayout, entries: [] });
   const rasterLayout = device.createPipelineLayout({
-    bindGroupLayouts: [baseLayout, emptyLayout, paramsLayout],
+    bindGroupLayouts: [gpu.baseLayout, emptyLayout, gpu.paramsLayout],
   });
   const makeRasterPipeline = (
     vertexEntry: 'vs_main' | 'vs_edges_main',
@@ -350,11 +210,11 @@ async function gbufferStageBody(
   });
   const unoccludePipeline = device.createComputePipeline({
     label: 'lm_unocclude',
-    layout: device.createPipelineLayout({ bindGroupLayouts: [baseLayout, unoccludeGroup1Layout, paramsLayout] }),
+    layout: device.createPipelineLayout({ bindGroupLayouts: [gpu.baseLayout, unoccludeGroup1Layout, gpu.paramsLayout] }),
     compute: {
       module: unoccludeModule,
       entryPoint: 'main',
-      constants: { cluster_aabb_offset_u32: inputs.clusterData.aabbOffsetU32 },
+      constants: { cluster_aabb_offset_u32: gpu.clusterAabbOffsetU32 },
     },
   });
 
@@ -382,37 +242,37 @@ async function gbufferStageBody(
       // to be outside of the boundaries of the geometry."
       // (godotengine/godot#69126). A texel therefore samples uv = (n + 1)/N.
       uvOffset: [-0.5 / width, -0.5 / height],
-      toCellSize: inputs.bakeParameters.toCellSize,
+      toCellSize: gpu.bakeParameters.toCellSize,
       baseTriangle: triangleOffset,
-      toCellOffset: inputs.bakeParameters.toCellOffset,
-      bias: inputs.bakeParameters.bias,
+      toCellOffset: gpu.bakeParameters.toCellOffset,
+      bias: gpu.bakeParameters.bias,
       gridSize: [
-        inputs.bakeParameters.gridSize,
-        inputs.bakeParameters.gridSize,
-        inputs.bakeParameters.gridSize,
+        gpu.bakeParameters.gridSize,
+        gpu.bakeParameters.gridSize,
+        gpu.bakeParameters.gridSize,
       ],
       pad2: 0,
     });
-    const rasterOffset = ring.next(rpBytes);
+    const rasterOffset = gpu.ring.next(rpBytes);
 
     const positionView = positionTex.createView({ dimension: '2d', baseArrayLayer: i, arrayLayerCount: 1 });
     const unoccludeView = unoccludeTex.createView({ dimension: '2d', baseArrayLayer: i, arrayLayerCount: 1 });
     const normalView = normalTex.createView({ dimension: '2d', baseArrayLayer: i, arrayLayerCount: 1 });
     const depthView = depthTex.createView();
-    const vertexCount = inputs.accel.sliceTriangleCount[i] * 3;
+    const vertexCount = gpu.accel.sliceTriangleCount[i] * 3;
 
     const drawInto = (pass: GPURenderPassEncoder, fill: GPURenderPipeline, wire: GPURenderPipeline): void => {
       //draw opaque
       pass.setPipeline(fill);
-      pass.setBindGroup(0, baseBindGroup);
+      pass.setBindGroup(0, gpu.baseBindGroup);
       pass.setBindGroup(1, emptyBindGroup); // placeholder: this kernel has no group 1
-      pass.setBindGroup(2, paramsBindGroup, [rasterOffset]);
+      pass.setBindGroup(2, gpu.paramsBindGroup, [rasterOffset]);
       pass.draw(vertexCount);
       //draw wire (ADR-0007: edge-expanded emulation)
       pass.setPipeline(wire);
-      pass.setBindGroup(0, baseBindGroup);
+      pass.setBindGroup(0, gpu.baseBindGroup);
       pass.setBindGroup(1, emptyBindGroup);
-      pass.setBindGroup(2, paramsBindGroup, [rasterOffset]);
+      pass.setBindGroup(2, gpu.paramsBindGroup, [rasterOffset]);
       pass.draw(vertexCount);
     };
 
@@ -458,19 +318,19 @@ async function gbufferStageBody(
       rayTo: 0,
       regionOfs: [0, 0],
       probeCount: 0,
-      denoiserRange: inputs.denoiserRange,
+      denoiserRange: options.denoiserRange,
     });
-    sliceParamOffsets.push(ring.next(pBytes));
+    sliceParamOffsets.push(gpu.ring.next(pBytes));
 
-    triangleOffset += inputs.accel.sliceTriangleCount[i];
+    triangleOffset += gpu.accel.sliceTriangleCount[i];
   }
 
   const computePass = encoder.beginComputePass({ label: 'lm_unocclude' });
   computePass.setPipeline(unoccludePipeline);
-  computePass.setBindGroup(0, baseBindGroup);
+  computePass.setBindGroup(0, gpu.baseBindGroup);
   computePass.setBindGroup(1, unoccludeBindGroup1);
   for (let i = 0; i < slices; i++) {
-    computePass.setBindGroup(2, paramsBindGroup, [sliceParamOffsets[i]]);
+    computePass.setBindGroup(2, gpu.paramsBindGroup, [sliceParamOffsets[i]]);
     computePass.dispatchWorkgroups(groupX, groupY);
     //no barrier, let them run all together
   }
@@ -478,12 +338,17 @@ async function gbufferStageBody(
 
   device.queue.submit([encoder.finish()]);
   await device.queue.onSubmittedWorkDone();
-  ring.markSynced();
+  gpu.ring.markSynced();
 
   // The raster-stage sources are dead once unocclude has run — free them
   // now (ARCHITECTURE §5: destroy targets at their last consumer).
   registry.destroyTexture(positionTex);
   registry.destroyTexture(unoccludeTex);
+
+  const textures: GBufferTextures = { position: positionOutTex, normal: normalTex, unocclude: unoccludeOutTex };
+  if (!options.readback) {
+    return { position: null, unocclude: null, normal: null, textures };
+  }
 
   /* --- readback (DEBUG_TEXTURES equivalents) --------------------------- */
 
@@ -496,14 +361,5 @@ async function gbufferStageBody(
     normal.push((await readbackSlice(device, normalTex, 'rgba16float', i)) as ReadbackImage16F);
   }
 
-  return {
-    position,
-    unocclude,
-    normal,
-    // Canonical post-unocclude textures for later stages (M3 samples these).
-    textures: { position: positionOutTex, normal: normalTex, unocclude: unoccludeOutTex },
-    destroy: () => {
-      registry.destroyAll(); // includes the params ring
-    },
-  };
+  return { position, unocclude, normal, textures };
 }

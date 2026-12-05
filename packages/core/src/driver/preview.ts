@@ -1,7 +1,7 @@
 /**
- * Preview helpers — visualize G-buffer readbacks as rgba8 images / PNG data
- * URLs for the demo and for eyeballing against native `DEBUG_TEXTURES`
- * dumps (PORTING_PLAYBOOK §7).
+ * Preview helpers — visualize G-buffer and light-atlas readbacks as rgba8
+ * images / PNG data URLs for the demo and for eyeballing against native
+ * `DEBUG_TEXTURES` dumps (PORTING_PLAYBOOK §7).
  *
  * Not a port: presentation-only.
  */
@@ -71,6 +71,58 @@ export function unoccludeToPreview(image: ReadbackImage32F): Rgba8Image {
     out[i * 4 + 3] = 255;
   }
   return { width: image.width, height: image.height, data: out };
+}
+
+/**
+ * HDR light atlas (rgbah words) → tone-mapped rgba8:
+ * `1 − e^(−exposure·x)` per channel (an exposure control, not a color
+ * pipeline — the real tonemapper is the consuming renderer's job). Empty
+ * texels (alpha < 0.5) stay dark; NaN/Inf values show up magenta so a
+ * broken kernel is impossible to overlook.
+ */
+export function lightToPreview(image: ReadbackImage16F, exposure = 1): Rgba8Image {
+  const out = new Uint8Array(image.width * image.height * 4);
+  for (let i = 0; i < image.width * image.height; i++) {
+    const lit = f16ToF32(image.data[i * 4 + 3]) >= 0.5;
+    for (let c = 0; c < 3; c++) {
+      if (!lit) {
+        out[i * 4 + c] = 24;
+        continue;
+      }
+      const x = f16ToF32(image.data[i * 4 + c]) * exposure;
+      // NaN → magenta (Inf is white, like an over-exposed highlight).
+      const bad = Number.isNaN(x);
+      const y = bad ? 0 : 1 - Math.exp(-x);
+      out[i * 4 + c] = bad ? (c === 1 ? 0 : 255) : Math.max(0, Math.min(255, Math.round(y * 255)));
+    }
+    out[i * 4 + 3] = 255;
+  }
+  return { width: image.width, height: image.height, data: out };
+}
+
+/** Summary of an HDR light atlas for captions: lit fraction, mean / max luminance-ish, NaN texels. */
+export function lightStats(image: ReadbackImage16F): { lit: number; mean: number; max: number; nan: number } {
+  const texels = image.width * image.height;
+  let lit = 0;
+  let sum = 0;
+  let max = 0;
+  let nan = 0;
+  for (let i = 0; i < texels; i++) {
+    if (f16ToF32(image.data[i * 4 + 3]) < 0.5) continue;
+    lit++;
+    let texelMax = 0;
+    for (let c = 0; c < 3; c++) {
+      const x = f16ToF32(image.data[i * 4 + c]);
+      if (Number.isNaN(x)) {
+        nan++;
+        break;
+      }
+      texelMax = Math.max(texelMax, x);
+    }
+    sum += texelMax;
+    max = Math.max(max, texelMax);
+  }
+  return { lit: texels > 0 ? lit / texels : 0, mean: lit > 0 ? sum / lit : 0, max, nan };
 }
 
 /** Draw an rgba8 image into a canvas 2D context, scaled to the canvas size. */

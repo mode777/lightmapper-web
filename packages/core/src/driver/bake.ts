@@ -1,5 +1,5 @@
 /**
- * The M2 bake orchestrator — the G-buffer subset of `LightmapperRD::bake`
+ * The bake orchestrator — the M2/M3 subset of `LightmapperRD::bake`
  * (godot/modules/lightmapper_rd/lightmapper_rd.cpp @
  * 67421f36e5069e62573c44beb8dd2f8f91e065b0). License: MIT (see NOTICE.md).
  *
@@ -8,25 +8,48 @@
  *           (@lightmapper/gbuffer renders materials onto UV2) + atlas
  *           layout (`blitMeshesIntoAtlas`) + slice blitting;
  *   STEP 2  acceleration structures (worker, M1 port);
- *   then    BakeParameters/global buffer assembly and the M2 GPU stages
- *           (`runGBufferStage`: raster split passes + unocclude).
+ *   then    BakeParameters/global buffer assembly and the GPU stages:
+ *           the G-buffer (`runGBufferStage`: raster split passes +
+ *           unocclude) and the PRIMARY direct-light pass
+ *           (`runDirectLightStage`, region-chunked).
+ *
+ * Two entry points share everything up to the GPU stages:
+ *   bakeGBuffer      stops after the G-buffer and returns its atlases (M2);
+ *   bakeDirectLight  continues with the primary pass and returns the
+ *                    direct-light lightmap (M3). Later milestones extend
+ *                    this path (secondary, probes, denoise, …).
  *
  * Progress fractions copy Godot's `p_step_function` calls (0.1 atlas,
- * 0.2 blit, 0.3+0.1·i plotting, 0.47 shaders, 0.49 unocclude) — they
- * define the UX. Returning `false` from `onProgress` aborts
- * (BAKE_ERROR_USER_ABORTED).
+ * 0.2 blit, 0.3+0.1·i plotting, 0.47 shaders, 0.49 unocclude, 0.5 direct
+ * light, then 0.5+0.1·count/total per region) — they define the UX.
+ * Returning `false` from `onProgress` aborts (BAKE_ERROR_USER_ABORTED).
+ *
+ * Resource contract (ARCHITECTURE §6): every GPU resource of a bake is
+ * tracked in one registry. A failed or cancelled bake frees all of it — also
+ * on a caller-owned device — and destroys a device it created itself.
  */
 
-import { blitMeshesIntoAtlas, type AtlasLayoutResult } from '../atlas/pack.js';
+import { blitMeshesIntoAtlas } from '../atlas/pack.js';
 import { blitAtlasSlices, type MeshAtlasImages } from '../atlas/blit.js';
-import { packClusterData, type AccelMesh, type AccelStructures } from '../accel/accel.js';
+import { packClusterData, type AccelMesh, type AccelStructures, type ClusterData } from '../accel/accel.js';
 import { AccelWorkerHost } from '../accel/accel-worker-client.js';
 import { assembleLights, packLightsBuffer } from '../scene/lights.js';
 import type { BakeScene } from '../scene/bake-scene.js';
 import { GRID_SIZE } from '../accel/accel.js';
 import { CULL_BACK, CULL_DISABLED, CULL_FRONT, type GpuBakeParameters } from '../layout/structs.js';
 import { requestBakeDevice, raceDeviceLost } from './device.js';
-import { runGBufferStage, type GBufferStageOutputs } from './stages/gbuffer.js';
+import { GpuResourceRegistry } from './registry.js';
+import { createGpuBake } from './gpu-bake.js';
+import { runGBufferStage } from './stages/gbuffer.js';
+import {
+  DEFAULT_REGION_SIZE,
+  QUALITY_RAY_COUNT,
+  clampRayCount,
+  directLightProgress,
+  planRegions,
+  runDirectLightStage,
+  type BakeQuality,
+} from './stages/direct-light.js';
 import type { ReadbackImage16F, ReadbackImage32F } from './readback.js';
 import type { Aabb } from '../math/aabb.js';
 
@@ -57,6 +80,16 @@ export interface BakeGBufferOptions {
   onProgress?: (fraction: number, message: string) => boolean;
 }
 
+export interface BakeDirectLightOptions extends BakeGBufferOptions {
+  /**
+   * Godot `BakeQuality` preset → ray count of the pass (32/128/512/2048,
+   * clamped to 16–8192 like Godot). Default 'medium' (LightmapGI's default).
+   */
+  quality?: BakeQuality;
+  /** Godot `rendering/lightmapping/bake_performance/region_size` (rounded up to a power of two). Default 512. */
+  regionSize?: number;
+}
+
 export type BakeGBufferError =
   | 'noWebGPU'
   | 'noAdapter'
@@ -69,6 +102,8 @@ export type BakeGBufferError =
   | 'atlasTooSmall'
   | 'deviceLost'
   | 'aborted';
+
+export type BakeError = BakeGBufferError;
 
 /** One mesh's atlas rect in atlas-UV terms (DESIGN §6). */
 export interface MeshRect {
@@ -96,6 +131,33 @@ export type BakeGBufferResult =
     }
   | { ok: false; error: BakeGBufferError };
 
+export type BakeDirectLightResult =
+  | {
+      ok: true;
+      atlasSize: [number, number];
+      atlasSlices: number;
+      /** Per addMesh, in insertion order. */
+      meshRects: MeshRect[];
+      /**
+       * The direct-light lightmap per slice (rgbah words) — Godot's
+       * `light_accum_tex` after the primary pass: the static lights'
+       * contribution, `exposure_normalization` applied.
+       */
+      lightmap: ReadbackImage16F[];
+      /**
+       * Godot's `light_source_tex` (the `2_light_primary_*.exr` dump): every
+       * light × `indirect_energy` — what the bounce and probe passes read.
+       */
+      lightSource: ReadbackImage16F[];
+      /** Ray count the pass ran with (the preset, after Godot's 16–8192 clamp). */
+      rayCount: number;
+      /** Grown scene bounds used for the grid (feeds previews). */
+      bounds: Aabb;
+      /** Destroy GPU resources held by this bake (readbacks stay valid). */
+      destroy: () => void;
+    }
+  | { ok: false; error: BakeError };
+
 /** Render one mesh's albedo/emission-on-UV2 images (bake_render_uv2 replacement). */
 type MaterialRenderer = (
   mesh: { positions: Float32Array; uv2: Float32Array; triangleCount: number },
@@ -118,7 +180,7 @@ async function loadMaterialRenderer(): Promise<MaterialRenderer> {
  * per axis (same float→int quirk as the atlas padding). A zero axis is
  * Godot's `BAKE_ERROR_LIGHTMAP_TOO_SMALL` (`ERR_FAIL_COND_V` on
  * lightmap_size in lightmap_gi.cpp) — the caller fails the bake on it.
- * (Exported for unit tests; `bakeGBuffer` is the only caller.)
+ * (Exported for unit tests; the bakes are the only callers.)
  */
 export function lightmapImageSize(
   hint: readonly [number, number] | undefined,
@@ -170,6 +232,8 @@ interface BakeContext {
   ownedDevice: GPUDevice | null;
 }
 
+type Step = (fraction: number, message: string) => void;
+
 /**
  * Bake the G-buffer stage (M2): atlas → accel → raster + unocclude →
  * position/normal/unocclude atlas readbacks.
@@ -183,29 +247,62 @@ export async function bakeGBuffer(
   options: BakeGBufferOptions = {},
 ): Promise<BakeGBufferResult> {
   const ctx: BakeContext = { ownedDevice: null };
-  try {
-    return await bakeGBufferBody(scene, options, ctx);
-  } catch (error) {
-    ctx.ownedDevice?.destroy();
-    if (error instanceof Aborted) return { ok: false, error: 'aborted' };
-    if (error instanceof LightmapTooSmall) return { ok: false, error: 'lightmapTooSmall' };
-    if (error instanceof DeviceLostError) return { ok: false, error: 'deviceLost' };
-    throw error;
-  }
+  return finishBake(ctx, runBake(scene, options, ctx, false));
 }
 
-async function bakeGBufferBody(
+/**
+ * Bake the direct-light stage (M3): the G-buffer stages followed by the
+ * primary pass; returns the direct-light lightmap and the bounce source.
+ * Same cancellation and failure contract as `bakeGBuffer`.
+ */
+export async function bakeDirectLight(
   scene: BakeScene,
-  options: BakeGBufferOptions,
+  options: BakeDirectLightOptions = {},
+): Promise<BakeDirectLightResult> {
+  const ctx: BakeContext = { ownedDevice: null };
+  return finishBake(ctx, runBake(scene, options, ctx, true));
+}
+
+/**
+ * Map the bake body's outcome to the typed result: typed failures and
+ * thrown signals free a device this bake created (a caller's device is
+ * never touched); a successful result takes the device over.
+ */
+async function finishBake<T extends BakeGBufferResult | BakeDirectLightResult>(
   ctx: BakeContext,
-): Promise<BakeGBufferResult> {
+  body: Promise<T>,
+): Promise<T> {
+  let result: T;
+  try {
+    result = await body;
+  } catch (error) {
+    ctx.ownedDevice?.destroy();
+    if (error instanceof Aborted) return { ok: false, error: 'aborted' } as T;
+    if (error instanceof LightmapTooSmall) return { ok: false, error: 'lightmapTooSmall' } as T;
+    if (error instanceof DeviceLostError) return { ok: false, error: 'deviceLost' } as T;
+    throw error;
+  }
+  // A typed failure after the device existed (`return` paths do not pass
+  // through the catch above).
+  if (!result.ok) ctx.ownedDevice?.destroy();
+  return result;
+}
+
+async function runBake(scene: BakeScene, options: BakeDirectLightOptions, ctx: BakeContext, throughDirect: false): Promise<BakeGBufferResult>;
+async function runBake(scene: BakeScene, options: BakeDirectLightOptions, ctx: BakeContext, throughDirect: true): Promise<BakeDirectLightResult>;
+async function runBake(
+  scene: BakeScene,
+  options: BakeDirectLightOptions,
+  ctx: BakeContext,
+  throughDirect: boolean,
+): Promise<BakeGBufferResult | BakeDirectLightResult> {
   const bias = options.bias ?? 0.01;
   const supersampling = options.supersampling ?? 1;
   const atlasMaxSize = options.atlasMaxSize ?? 2048;
   const denoise = options.denoise ?? { strength: 1, range: 8 };
   const onProgress = options.onProgress;
 
-  const step = (fraction: number, message: string): void => {
+  const step: Step = (fraction, message) => {
     if (onProgress !== undefined && onProgress(fraction, message) === false) {
       throw new Aborted();
     }
@@ -215,7 +312,7 @@ async function bakeGBufferBody(
     return { ok: false, error: 'noMeshes' };
   }
 
-  // Reject mesh inputs the M2 flow cannot handle yet (unwrap integration is
+  // Reject mesh inputs the flow cannot handle yet (unwrap integration is
   // the demo's job for now; Godot always receives uv2 from bake_render_uv2).
   for (let i = 0; i < scene.meshes.length; i++) {
     if (scene.resolveMesh(i).uv2 === undefined) {
@@ -257,17 +354,8 @@ async function bakeGBufferBody(
   const device = deviceRequest.device;
   ctx.ownedDevice = deviceRequest.owned ? device : null;
 
-  // Typed failure after the device exists. A plain `return` does not pass
-  // through the wrapper's catch, so a device this bake created must be
-  // released here explicitly (a caller's device is never touched).
-  const fail = (error: BakeGBufferError): BakeGBufferResult => {
-    ctx.ownedDevice?.destroy();
-    ctx.ownedDevice = null;
-    return { ok: false, error };
-  };
-
   step(0.1, 'Determining optimal atlas size');
-  const layout: AtlasLayoutResult = blitMeshesIntoAtlas(
+  const layout = blitMeshesIntoAtlas(
     images.map((img) => ({ width: img.albedo.width, height: img.albedo.height })),
     {
       maxTextureSize: atlasMaxSize,
@@ -277,7 +365,7 @@ async function bakeGBufferBody(
     },
   );
   if (!layout.ok) {
-    return fail(layout.error);
+    return { ok: false, error: layout.error };
   }
 
   step(0.2, 'Blitting albedo and emission');
@@ -316,7 +404,7 @@ async function bakeGBufferBody(
       meshes: accelMeshes,
       atlasSize: layout.atlasSize,
       atlasSlices: layout.atlasSlices,
-      probePositions: probePositions,
+      probePositions,
       gridSize: GRID_SIZE,
     });
   } finally {
@@ -351,64 +439,112 @@ async function bakeGBufferBody(
     supersamplingFactor: supersampling,
   };
 
-  const clusterData = packClusterData(accel.clusterIndices, accel.clusterAabbs);
+  const clusterData: ClusterData = packClusterData(accel.clusterIndices, accel.clusterAabbs);
 
   /* GPU stages */
 
   step(0.47, 'Preparing shaders');
   step(0.49, 'Un-occluding geometry');
 
-  const deviceLost = raceDeviceLost(device).then((info) => {
-    throw new DeviceLostError(info);
-  });
-  // The loser of the race must not surface later as an unhandled rejection
-  // (the device may be lost long after a successful bake).
-  deviceLost.catch(() => undefined);
-  const outputs: GBufferStageOutputs = await Promise.race([
-    runGBufferStage(device, {
-      accel,
-      clusterData,
-      lightsBytes,
-      probesBytes,
-      bakeParameters,
-      atlasSize: [layout.atlasSize[0], layout.atlasSize[1]],
+  const registry = new GpuResourceRegistry(device);
+  try {
+    const deviceLost = raceDeviceLost(device).then<never>((info) => {
+      throw new DeviceLostError(info);
+    });
+    // The loser of the race must not surface later as an unhandled rejection
+    // (the device may be lost long after a successful bake).
+    deviceLost.catch(() => undefined);
+
+    const gpu = await Promise.race([
+      createGpuBake(device, registry, {
+        accel,
+        clusterData,
+        lightsBytes,
+        probesBytes,
+        bakeParameters,
+        atlasSize: layout.atlasSize,
+        atlasSlices: layout.atlasSlices,
+        albedoSlices: slices.albedo,
+        emissionSlices: slices.emission,
+      }),
+      deviceLost,
+    ]);
+    const gbuffer = await Promise.race([
+      runGBufferStage(gpu, { denoiserRange, readback: !throughDirect }),
+      deviceLost,
+    ]);
+
+    const meshRects: MeshRect[] = meshes.map((mesh, i) => ({
+      slice: layout.slots[i].slice,
+      offset: [
+        layout.slots[i].offset[0] / layout.atlasSize[0],
+        layout.slots[i].offset[1] / layout.atlasSize[1],
+      ],
+      scale: [
+        images[i].albedo.width / layout.atlasSize[0],
+        images[i].albedo.height / layout.atlasSize[1],
+      ],
+    }));
+
+    // Hand the device over to the result — only on a success return, so a
+    // cancellation in any later stage still reaches finishBake's cleanup.
+    const takeDevice = (): (() => void) => {
+      const ownedDevice = ctx.ownedDevice;
+      ctx.ownedDevice = null;
+      return () => {
+        registry.destroyAll();
+        ownedDevice?.destroy();
+      };
+    };
+
+    if (!throughDirect) {
+      return {
+        ok: true,
+        atlasSize: layout.atlasSize,
+        atlasSlices: layout.atlasSlices,
+        meshRects,
+        position: gbuffer.position as ReadbackImage32F[],
+        unocclude: gbuffer.unocclude as ReadbackImage32F[],
+        normal: gbuffer.normal as ReadbackImage16F[],
+        bounds,
+        destroy: takeDevice(),
+      };
+    }
+
+    /* PRIMARY (direct) LIGHT PASS */
+
+    step(0.5, 'Plot direct lighting');
+    // Set ray count to the quality used for direct light and bounces.
+    const rayCount = clampRayCount(QUALITY_RAY_COUNT[options.quality ?? 'medium']);
+    const direct = await Promise.race([
+      runDirectLightStage(gpu, {
+        rayCount,
+        denoiserRange,
+        regions: planRegions(layout.atlasSize, options.regionSize ?? DEFAULT_REGION_SIZE),
+        gbuffer: gbuffer.textures,
+        onRegion: (count, total) => {
+          const progress = directLightProgress(count, total);
+          step(progress.fraction, progress.message);
+        },
+      }),
+      deviceLost,
+    ]);
+
+    return {
+      ok: true,
+      atlasSize: layout.atlasSize,
       atlasSlices: layout.atlasSlices,
-      albedoSlices: slices.albedo,
-      emissionSlices: slices.emission,
-      denoiserRange: denoise !== null ? denoise.range : 1,
-    }),
-    deviceLost,
-  ]);
-
-  const meshRects: MeshRect[] = meshes.map((mesh, i) => ({
-    slice: layout.slots[i].slice,
-    offset: [
-      layout.slots[i].offset[0] / layout.atlasSize[0],
-      layout.slots[i].offset[1] / layout.atlasSize[1],
-    ],
-    scale: [
-      images[i].albedo.width / layout.atlasSize[0],
-      images[i].albedo.height / layout.atlasSize[1],
-    ],
-  }));
-
-  // From here the result owns the device (its destroy() frees everything).
-  const ownedDevice = ctx.ownedDevice;
-  ctx.ownedDevice = null;
-  return {
-    ok: true,
-    atlasSize: [layout.atlasSize[0], layout.atlasSize[1]],
-    atlasSlices: layout.atlasSlices,
-    meshRects,
-    position: outputs.position,
-    unocclude: outputs.unocclude,
-    normal: outputs.normal,
-    bounds,
-    destroy: () => {
-      outputs.destroy();
-      ownedDevice?.destroy();
-    },
-  };
+      meshRects,
+      lightmap: direct.lightmap,
+      lightSource: direct.lightSource,
+      rayCount,
+      bounds,
+      destroy: takeDevice(),
+    };
+  } catch (error) {
+    registry.destroyAll();
+    throw error;
+  }
 }
 
 /** MeshInput.cullMode name → GPU value (CullMode enum). */
