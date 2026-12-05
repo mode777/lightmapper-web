@@ -2,20 +2,31 @@
 """Software-WebGPU end-to-end check of the demo on the verification box.
 
 Runs the built demo (`demos/cornell/dist`) in chrome-headless-shell with
-SwiftShader WebGPU via CDP, triggers the M2 G-buffer stage (`?autorun`) and
-asserts that the baked atlases actually contain geometry.
+SwiftShader WebGPU via CDP, triggers a milestone stage through the demo's
+`?autorun` hook and asserts the baked atlases analytically:
+
+  --stage m2  (default)  G-buffer stage: raster coverage, exact wall
+                         positions/normals, edge-expansion ring, and the
+                         un-occlusion mask — which exercises `trace_ray`.
+  --stage m3             Direct-light stage on the fixture (omni attenuation
+                         law, box umbra, no NaNs) plus nine micro-scenes baked
+                         through the page's debug hook, one per code path of
+                         `trace_direct_light`
+                         (tools/selfcheck/m3-direct-light.js).
 
 Why this exists: the project has no GPU in CI (ADR-0011) and WebGPU
 validation errors never throw — invalid pipelines silently produce empty
-bakes. This script catches that class of bug before a human looks at Pages.
+bakes. This script catches that class of bug before a human looks at Pages,
+and — for M3 — compares the lighting against closed-form expectations.
 
 Usage (from the repo root, after `npm run build:demo`):
 
-    python3 tools/verify-demo-remote.py [--screenshot out.png]
+    python3 tools/verify-demo-remote.py [--stage m2|m3] [--screenshot out.png]
     python3 tools/verify-demo-remote.py --url https://mode777.github.io/lightmapper-web/
 
-The second form skips the upload and checks the *deployed* site instead of
-a local build (run it after the Pages deploy goes green).
+The `--url` form skips the upload and checks the *deployed* site instead of a
+local build (run it after the Pages deploy goes green). M3 takes a few minutes
+on software WebGPU (the fixture is ~400k covered texels × 32 shadow rays).
 
 Environment:
     SSH_HOST, SSH_USER, SSH_PASSWORD   verification box credentials
@@ -23,7 +34,7 @@ Environment:
     CHROME_SHELL_PATH                  optional; chrome-headless-shell binary
                                        on the box (defaults to the documented path)
 
-Exit status: 0 when every atlas slice has raster coverage, 1 otherwise.
+Exit status: 0 when every check passes, 1 otherwise.
 Remote side needs only Python 3 + the browser (the CDP client is stdlib-only).
 """
 
@@ -35,6 +46,7 @@ import posixpath
 import sys
 import tarfile
 import tempfile
+from pathlib import Path
 
 import paramiko
 
@@ -55,7 +67,14 @@ FLAGS = [
     "--disable-dawn-features=disallow_unsafe_apis",
 ]
 
-POLL_JS = r"""
+# Per stage: the `?autorun` query the demo understands and how long the bake
+# may take on software WebGPU before the run counts as a hang.
+STAGE_QUERY = {"m2": "autorun", "m3": "autorun=m3&quality=low"}
+STAGE_DEADLINE = {"m2": 240, "m3": 1800}
+
+
+def poll_js(stage: str) -> str:
+    return r"""
 (() => {
   const pick = (id) => {
     const el = document.getElementById(id);
@@ -63,17 +82,18 @@ POLL_JS = r"""
   };
   return JSON.stringify({
     probe: pick('probe'),
-    status: pick('m2-status'),
-    headings: [...document.querySelectorAll('#m2-output h3')].map((h) => h.textContent),
+    status: pick('%s-status'),
+    headings: [...document.querySelectorAll('#%s-output h3')].map((h) => h.textContent),
   });
 })()
-"""
+""" % (stage, stage)
+
 
 # Analytic check against demos/cornell/src/fixture.ts: four planar wall
 # quads whose exact world position and normal are known for every texel.
 # A texel's fragment samples uv = (x + 1) / W because of the half-pixel
 # uv_offset quirk, and chart UVs map linearly onto the rect.
-SELFCHECK_JS = r"""
+M2_SELFCHECK_JS = r"""
 (() => {
   const r = window.__lightmapperLastGBuffer;
   const dbg = window.__lightmapperDebug;
@@ -258,6 +278,13 @@ SELFCHECK_JS = r"""
 })()
 """
 
+# The M3 self-check lives in its own file: it is a sizable program (fixture
+# regions + seven micro-scene builds and their closed-form expectations) that
+# is evaluated with awaitPromise, so it gets its own syntax check (`node
+# --check`) instead of hiding in a Python string.
+M3_SELFCHECK_JS = (Path(__file__).parent / "selfcheck" / "m3-direct-light.js").read_text(encoding="utf-8")
+
+
 # Runs on the box. stdlib only (no pip / websocket-client there).
 REMOTE_DRIVER = r"""#!/usr/bin/env python3
 import base64, functools, http.server, json, os, shutil, socket, struct, subprocess, sys, threading, time, urllib.request
@@ -269,6 +296,8 @@ SCREENSHOT = sys.argv[4]
 SELFCHECK = base64.b64decode(sys.argv[5]).decode()
 DOCROOT = sys.argv[6]
 TARGET = sys.argv[7] if len(sys.argv) > 7 else ""  # deployed URL → no local server
+QUERY = sys.argv[8] if len(sys.argv) > 8 else "autorun"  # the demo's ?autorun… hook
+DEADLINE = int(sys.argv[9]) if len(sys.argv) > 9 else 240
 
 
 class QuietHandler(http.server.SimpleHTTPRequestHandler):
@@ -358,10 +387,10 @@ def main():
     subprocess.run(["rm", "-rf", profile], check=False)
     if TARGET:
         httpd = None  # check the deployed site as-is
-        url = TARGET + ("&" if "?" in TARGET else "?") + "autorun"
+        url = TARGET + ("&" if "?" in TARGET else "?") + QUERY
     else:
         httpd = serve(DOCROOT)
-        url = "http://127.0.0.1:%d/index.html?autorun" % httpd.server_address[1]
+        url = "http://127.0.0.1:%d/index.html?%s" % (httpd.server_address[1], QUERY)
     chrome = subprocess.Popen(
         [CHROME, "--headless", "--no-sandbox", "--disable-gpu-sandbox",
          "--user-data-dir=" + profile, "--remote-debugging-port=%d" % cdp,
@@ -384,12 +413,12 @@ def main():
         ws = MiniWS(target)
         counter = [0]
 
-        def call(method, params=None):
+        def call(method, params=None, timeout=120):
             counter[0] += 1
             rid = counter[0]
             ws.send_text(json.dumps({"id": rid, "method": method, "params": params or {}}))
             while True:
-                msg = json.loads(ws.recv_text())
+                msg = json.loads(ws.recv_text(timeout))
                 if msg.get("id") == rid:
                     if "error" in msg:
                         raise RuntimeError("%s: %s" % (method, msg["error"]))
@@ -398,7 +427,7 @@ def main():
         call("Page.enable")
         call("Page.navigate", {"url": url})
         state = None
-        deadline = time.time() + 240
+        deadline = time.time() + DEADLINE
         while time.time() < deadline:
             res = call("Runtime.evaluate", {"expression": POLL, "returnByValue": True})
             state = json.loads(res["result"]["value"])
@@ -408,7 +437,9 @@ def main():
             time.sleep(2)
         selfcheck = None
         if state and "baked" in (state.get("status") or ""):
-            res = call("Runtime.evaluate", {"expression": SELFCHECK, "returnByValue": True})
+            # awaitPromise: the M3 check bakes its micro-scenes inside the page.
+            res = call("Runtime.evaluate", {"expression": SELFCHECK, "returnByValue": True, "awaitPromise": True},
+                       timeout=DEADLINE)
             try:
                 selfcheck = json.loads(res["result"]["value"])
             except Exception:
@@ -442,106 +473,38 @@ def rrun(ssh, cmd, timeout=120):
     return o, e
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--screenshot", default=None, help="download the page screenshot to this path")
-    parser.add_argument("--url", default=None,
-                        help="check the deployed site at this URL instead of a local build")
-    args = parser.parse_args()
-
-    for var in ("SSH_HOST", "SSH_USER", "SSH_PASSWORD"):
-        if var not in os.environ:
-            sys.exit(f"{var} is not set — this check needs the verification box (AGENTS.md).")
-    dist = os.path.join("demos", "cornell", "dist", "index.html")
-    if args.url is None and not os.path.isfile(dist):
-        sys.exit("demos/cornell/dist is missing — run `npm run build:demo` first.")
-
-    ssh = paramiko.SSHClient()
-    # Hosts already in known_hosts are verified; unknown ones are trusted on
-    # first use (the box is reached by name/IP from the environment).
-    ssh.load_system_host_keys()
-    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    ssh.connect(os.environ["SSH_HOST"], username=os.environ["SSH_USER"],
-                password=os.environ["SSH_PASSWORD"], timeout=20)
+def free_mib(ssh, path: str) -> int:
+    """Free space (MiB) on the filesystem holding `path` on the box."""
+    out, _ = rrun(ssh, f"df -Pk {path} | tail -n +2")
     try:
-        home, _ = rrun(ssh, "echo $HOME")
-        remote_dir = posixpath.join(home.strip(), "lightmapper-verify")
-        rrun(ssh, f"mkdir -p {remote_dir}")
-        if args.url is None:
-            rrun(ssh, f"rm -rf {remote_dir}/docroot && mkdir -p {remote_dir}/docroot")
-            with tempfile.NamedTemporaryFile(suffix=".tgz", delete=False) as tmp:
-                tar_path = tmp.name
-            with tarfile.open(tar_path, "w:gz") as tar:
-                tar.add(os.path.dirname(dist), arcname=".")
-            sftp = ssh.open_sftp()
-            sftp.put(tar_path, posixpath.join(remote_dir, "demo.tgz"))
-            os.unlink(tar_path)
-            sftp.close()
-            rrun(ssh, f"cd {remote_dir}/docroot && tar xzf ../demo.tgz")
-        sftp = ssh.open_sftp()
-        with sftp.open(posixpath.join(remote_dir, "drive.py"), "w") as f:
-            f.write(REMOTE_DRIVER)
-        sftp.close()
+        return int(out.split()[3]) // 1024
+    except (IndexError, ValueError):
+        return -1
 
-        chrome = os.environ.get("CHROME_SHELL_PATH", DEFAULT_CHROME)
-        shot_remote = "/tmp/lightmapper-verify.png" if args.screenshot else ""
-        out, err = rrun(
-            ssh,
-            # The driver serves the build itself (in-process, ephemeral port)
-            # and drives the browser; one bounded process, nothing left behind.
-            "python3 {d}/drive.py '{c}' '{f}' '{b}' '{s}' '{k}' '{root}' '{u}'".format(
-                d=remote_dir, c=chrome,
-                f=json.dumps(FLAGS).replace("'", "'\\''"),
-                b=base64.b64encode(POLL_JS.encode()).decode(),
-                s=shot_remote,
-                k=base64.b64encode(SELFCHECK_JS.encode()).decode(),
-                root=f"{remote_dir}/docroot",
-                u=args.url.rstrip("/") + "/" if args.url else "",
-            ),
-            timeout=460,
-        )
-        print(out.strip())
-        if err.strip():
-            print("remote stderr:", err.strip()[-1500:], file=sys.stderr)
 
-        if args.screenshot and shot_remote:
-            sftp = ssh.open_sftp()
-            try:
-                sftp.get(shot_remote, args.screenshot)
-                print(f"screenshot: {args.screenshot}")
-            finally:
-                sftp.close()
-    finally:
-        ssh.close()
+def require_disk_space(ssh, path: str, stage: str) -> None:
+    """
+    A full disk makes SFTP land zero-byte uploads ("size mismatch in put"),
+    which is a baffling failure for a bake check. This script needs very
+    little — the demo tarball, a ~2 MB browser profile, a screenshot — so it
+    only refuses below a few times that; but on a shared box "almost full"
+    is worth hearing about before it bites.
+    """
+    free = free_mib(ssh, path)
+    if 0 <= free < 8:
+        sys.exit(f"FAIL: the verification box has only {free} MiB free on {path} — "
+                 "a bake check cannot run like this (uploads arrive empty). Free space on the box.")
+    if free < 512:
+        print(f"warning: the verification box has only {free} MiB free on {path} — the {stage} check "
+              "needs a few MiB of temporary space, but the box is nearly full.", file=sys.stderr)
 
-    if args.url:
-        print(f"deployed site: {args.url}")
-    result_line = next((l for l in out.splitlines() if l.startswith("RESULT ")), None)
-    if result_line is None:
-        sys.exit("FAIL: the page never reported a result")
-    state = json.loads(result_line[len("RESULT "):])
-    status = state.get("status") or ""
-    print("status:", status)
-    for h in state.get("headings") or []:
-        print(" ", h)
 
-    ok = "baked" in status and bool(state.get("headings"))
-    for heading in state.get("headings") or []:
-        try:
-            coverage = float(heading.split("coverage ")[1].split("%")[0])
-        except (IndexError, ValueError):
-            ok = False
-            continue
-        if coverage <= 0.0:
-            ok = False
-    if not ok:
-        sys.exit("FAIL: no geometry in the baked atlases (see status above)")
-
-    # Analytic content check (positions/normals of the planar fixture walls).
-    selfcheck = state.get("selfcheck") or {}
+def check_m2(selfcheck: dict) -> bool:
+    """M2 criteria; prints one line per check. Returns False on any failure."""
+    ok = True
     if "error" in selfcheck or not selfcheck:
         print("self-check:", selfcheck or "missing")
-        sys.exit("FAIL: analytic self-check did not run")
+        return False
     for rect in (selfcheck.get("layout") or {}).get("rects") or []:
         print(f"  rect: slice {rect['slice']} at ({rect['ox']}, {rect['oy']}) size {rect['w']}x{rect['h']}")
     for name, c in selfcheck.items():
@@ -596,10 +559,228 @@ def main():
         # texel; an exact interpolation must be far below a quarter texel.
         if c["maxPosErr"] > 0.004 or c["maxNrmErr"] > 0.01:
             ok = False
+    return ok
+
+
+def check_m3(selfcheck: dict) -> bool:
+    """M3 criteria; prints one line per check. Returns False on any failure."""
+    ok = True
+    if "error" in selfcheck or not selfcheck:
+        print("self-check:", selfcheck or "missing")
+        return False
+
+    def show_report(c: dict) -> None:
+        w = c.get("worst")
+        if w:
+            print(f"    first mismatch {json.dumps(w)[:260]}")
+
+    def fail(reason: str) -> None:
+        nonlocal ok
+        ok = False
+        print(f"    ✗ {reason}")
+
+    for message in selfcheck.get("gpuErrors") or []:
+        fail(f"uncaptured GPU error during the micro-scene bakes: {message}")
+    if "gpuErrors" not in selfcheck:
+        fail("the page exposed no GPU error listener (demo build without __lightmapperDebug.getDevice)")
+
+    fixture = selfcheck.get("fixture") or {}
+    if "rayCount" not in fixture:
+        print(f"  fixture: {fixture or 'missing'}")
+        ok = False
+    else:
+        print(f"  fixture: atlas {fixture['atlas']} × {fixture['slices']} slice(s), {fixture['rayCount']} rays/texel")
+        slices = fixture["slices"]
+        for s in range(slices):
+            c = fixture.get(f"sweep{s}") or {}
+            print(f"    slice {s}: {c.get('lit')} lit texels, {c.get('bad')} NaN/Inf/negative")
+            if c.get("bad") or (c.get("lit") or 0) < 100000:
+                fail(f"slice {s}: {c.get('bad')} bad texels, {c.get('lit')} lit (needs 0 bad, ≥ 100000 lit)")
+                show_report(c)
+        minimum = {"ceilingLit": 50000, "frontWallUmbra": 1000, "frontWallLit": 20000}
+        titles = {
+            "ceilingLit": "whole ceiling = omni attenuation law, lamp footprint included (no ceiling shadows upstream)",
+            "frontWallUmbra": "front wall behind the short box = 0 (umbra)",
+            "frontWallLit": "front wall above the box = omni attenuation law",
+        }
+        for name, least in minimum.items():
+            c = fixture.get(name) or {}
+            print(f"    {name} ({titles[name]}): checked {c.get('checked')} (skipped {c.get('skipped')}) "
+                  f"maxRel {c.get('maxRel', 0):.2e} mismatches {c.get('mismatches')}")
+            if c.get("mismatches"):
+                fail(f"{name}: {c['mismatches']} mismatches")
+                show_report(c)
+            if (c.get("checked") or 0) < least:
+                fail(f"{name}: only {c.get('checked')} texels checked (needs ≥ {least})")
+
+    scenes = selfcheck.get("scenes") or {}
+    print(f"  micro-scenes ({len(scenes)}):")
+    for name, sc in scenes.items():
+        if sc.get("error"):
+            print(f"    {name}: FAILED — {sc['error']}")
+            ok = False
+            continue
+        lm = sc.get("lightmap") or {}
+        line = (f"    {name}: {sc.get('note')}\n"
+                f"      atlas {sc.get('atlas')}, {sc.get('rayCount')} rays — lightmap: checked {lm.get('checked')} "
+                f"maxRel {lm.get('maxRel', 0):.2e} mismatches {lm.get('mismatches')}")
+        if "lightSource" in sc:
+            src = sc["lightSource"]
+            line += f"; light_source: checked {src.get('checked')} mismatches {src.get('mismatches')}"
+        if "penumbra" in sc:
+            pe = sc["penumbra"]
+            line += (f"; penumbra: {pe.get('exact')} exact texels, {len(pe.get('profile') or [])} in the transition, "
+                     f"max |got − MC| {pe.get('maxDev')} (tolerance {pe.get('tolerance')}), "
+                     f"mean(got − MC) {pe.get('meanDev') or 0:+.4f}")
+        print(line)
+        if not sc.get("ok"):
+            fail(f"{name}: kernel disagrees with the expectation")
+            show_report(lm)
+            if "lightSource" in sc:
+                show_report(sc["lightSource"])
+        if (lm.get("checked") or 0) < 40:
+            fail(f"{name}: only {lm.get('checked')} texels checked")
+        if "lightSource" in sc and (sc["lightSource"].get("checked") or 0) < 40:
+            fail(f"{name}: only {sc['lightSource'].get('checked')} light_source texels checked")
+        if "penumbra" in sc:
+            pe = sc["penumbra"]
+            # Per-texel estimates are noisy (64 binary samples each); their
+            # column means must track the reference without bias.
+            columns = {}
+            for _y, _x, wx, exp, got in pe.get("profile") or []:
+                columns.setdefault(wx, []).append((exp, got))
+            if abs(pe.get("meanDev") or 0) > 0.03:
+                fail(f"softShadow: penumbra is biased by {pe.get('meanDev'):+.4f} against the reference")
+            if len(columns) < 10:
+                fail(f"softShadow: penumbra profile has only {len(columns)} columns")
+            print(f"      penumbra through the slab edge, {len(columns)} columns of world x — "
+                  "column mean of expected → got:")
+            cells = [f"{wx:+.3f}: {sum(e for e, _ in v) / len(v):.2f}→{sum(g for _, g in v) / len(v):.2f}"
+                     for wx, v in sorted(columns.items())]
+            for i in range(0, len(cells), 5):
+                print("        " + "   ".join(cells[i:i + 5]))
+    return ok
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--stage", choices=sorted(STAGE_QUERY), default="m2",
+                        help="which milestone stage to run (default: m2, the G-buffer)")
+    parser.add_argument("--screenshot", default=None, help="download the page screenshot to this path")
+    parser.add_argument("--url", default=None,
+                        help="check the deployed site at this URL instead of a local build")
+    args = parser.parse_args()
+    stage = args.stage
+
+    for var in ("SSH_HOST", "SSH_USER", "SSH_PASSWORD"):
+        if var not in os.environ:
+            sys.exit(f"{var} is not set — this check needs the verification box (AGENTS.md).")
+    dist = os.path.join("demos", "cornell", "dist", "index.html")
+    if args.url is None and not os.path.isfile(dist):
+        sys.exit("demos/cornell/dist is missing — run `npm run build:demo` first.")
+
+    ssh = paramiko.SSHClient()
+    # Hosts already in known_hosts are verified; unknown ones are trusted on
+    # first use (the box is reached by name/IP from the environment).
+    ssh.load_system_host_keys()
+    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    ssh.connect(os.environ["SSH_HOST"], username=os.environ["SSH_USER"],
+                password=os.environ["SSH_PASSWORD"], timeout=20)
+    try:
+        home, _ = rrun(ssh, "echo $HOME")
+        remote_dir = posixpath.join(home.strip(), "lightmapper-verify")
+        rrun(ssh, f"mkdir -p {remote_dir}")
+        require_disk_space(ssh, remote_dir, stage)
+        if args.url is None:
+            rrun(ssh, f"rm -rf {remote_dir}/docroot && mkdir -p {remote_dir}/docroot")
+            with tempfile.NamedTemporaryFile(suffix=".tgz", delete=False) as tmp:
+                tar_path = tmp.name
+            with tarfile.open(tar_path, "w:gz") as tar:
+                tar.add(os.path.dirname(dist), arcname=".")
+            sftp = ssh.open_sftp()
+            sftp.put(tar_path, posixpath.join(remote_dir, "demo.tgz"))
+            os.unlink(tar_path)
+            sftp.close()
+            rrun(ssh, f"cd {remote_dir}/docroot && tar xzf ../demo.tgz")
+        sftp = ssh.open_sftp()
+        with sftp.open(posixpath.join(remote_dir, "drive.py"), "w") as f:
+            f.write(REMOTE_DRIVER)
+        sftp.close()
+
+        chrome = os.environ.get("CHROME_SHELL_PATH", DEFAULT_CHROME)
+        shot_remote = "/tmp/lightmapper-verify.png" if args.screenshot else ""
+        deadline = STAGE_DEADLINE[stage]
+        selfcheck_js = M2_SELFCHECK_JS if stage == "m2" else M3_SELFCHECK_JS
+        out, err = rrun(
+            ssh,
+            # The driver serves the build itself (in-process, ephemeral port)
+            # and drives the browser; one bounded process, nothing left behind.
+            "python3 {d}/drive.py '{c}' '{f}' '{b}' '{s}' '{k}' '{root}' '{u}' '{q}' {t}".format(
+                d=remote_dir, c=chrome,
+                f=json.dumps(FLAGS).replace("'", "'\\''"),
+                b=base64.b64encode(poll_js(stage).encode()).decode(),
+                s=shot_remote,
+                k=base64.b64encode(selfcheck_js.encode()).decode(),
+                root=f"{remote_dir}/docroot",
+                u=args.url.rstrip("/") + "/" if args.url else "",
+                q=STAGE_QUERY[stage],
+                t=deadline,
+            ),
+            timeout=2 * deadline + 220,
+        )
+        print(out.strip())
+        if err.strip():
+            print("remote stderr:", err.strip()[-1500:], file=sys.stderr)
+
+        if args.screenshot and shot_remote:
+            sftp = ssh.open_sftp()
+            try:
+                sftp.get(shot_remote, args.screenshot)
+                print(f"screenshot: {args.screenshot}")
+            finally:
+                sftp.close()
+    finally:
+        ssh.close()
+
+    if args.url:
+        print(f"deployed site: {args.url}")
+    result_line = next((l for l in out.splitlines() if l.startswith("RESULT ")), None)
+    if result_line is None:
+        sys.exit("FAIL: the page never reported a result")
+    state = json.loads(result_line[len("RESULT "):])
+    status = state.get("status") or ""
+    print("status:", status)
+    for h in state.get("headings") or []:
+        print(" ", h)
+
+    ok = "baked" in status and bool(state.get("headings"))
+    for heading in state.get("headings") or []:
+        try:
+            coverage = float(heading.split("coverage ")[1].split("%")[0])
+        except (IndexError, ValueError):
+            try:
+                coverage = float(heading.split("lit ")[1].split("%")[0])
+            except (IndexError, ValueError):
+                coverage = 0.0
+        if coverage <= 0.0:
+            ok = False
     if not ok:
-        sys.exit("FAIL: baked G-buffer content deviates from the fixture geometry")
-    print("PASS: raster coverage + exact wall positions/normals, edge-expansion ring, "
-          "and un-occlusion (trace_ray) all match the fixture analytically")
+        sys.exit("FAIL: no geometry in the baked atlases (see status above)")
+
+    # Analytic content check.
+    selfcheck = state.get("selfcheck") or {}
+    if stage == "m2":
+        if not check_m2(selfcheck):
+            sys.exit("FAIL: baked G-buffer content deviates from the fixture geometry")
+        print("PASS: raster coverage + exact wall positions/normals, edge-expansion ring, "
+              "and un-occlusion (trace_ray) all match the fixture analytically")
+    else:
+        if not check_m3(selfcheck):
+            sys.exit("FAIL: direct light deviates from the closed-form expectations")
+        print("PASS: direct light matches closed-form expectations on the fixture (omni attenuation law "
+              "on the ceiling and front wall, box umbra, no NaNs) and on 9 micro-scenes (directional, hard "
+              "shadow, spot cone, range cut-off, transparency, light masks, soft-shadow penumbra, and the "
+              "up/down-facing shadow asymmetry pinned as an upstream quirk)")
 
 
 if __name__ == "__main__":

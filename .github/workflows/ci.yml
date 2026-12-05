@@ -27,6 +27,15 @@ jobs:
       - name: Unit tests
         run: npm test
 
+      # The software-WebGPU check (tools/verify-demo-remote.py) only runs on
+      # the verification box; here its PASS/FAIL verdict logic is unit-tested
+      # and its M3 self-check harness is executed against a stub bake
+      # (packages/core/test/m3-selfcheck-harness.test.ts).
+      - name: Verification tooling
+        run: |
+          python3 -m py_compile tools/verify-demo-remote.py
+          python3 tools/selfcheck/test_verdict.py
+
       - name: Build demo
         run: npm run build:demo
 
