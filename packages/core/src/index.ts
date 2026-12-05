@@ -25,4 +25,7 @@ export * from './driver/readback.js';
 export * from './driver/preview.js';
 export * from './driver/stages/gbuffer.js';
 export * from './driver/stages/direct-light.js';
+export * from './driver/stages/indirect-light.js';
+export * from './driver/stages/light-probes.js';
+export * from './driver/stages/pack-l1.js';
 export * from './driver/bake.js';

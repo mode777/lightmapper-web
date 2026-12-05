@@ -23,12 +23,16 @@
  *    `await device.queue.onSubmittedWorkDone()` — the non-blocking
  *    equivalent, which yields to the event loop between regions.
  *  - ADR-0015: the kernel's USE_SH_LIGHTMAPS / USE_SHADOWMASK variants are
- *    pipeline override constants; both are off here (SH lightmaps M4/M5,
- *    shadowmask M5). Binding 5 (shadowmask) stays in every pipeline's
- *    interface, so a 1×1×1 dummy stands in while the variant is off.
+ *    pipeline override constants; shadowmask is off here (M5). USE_SH_LIGHTMAPS
+ *    is an option (M4): with it on, accum_light has 4 × atlas_slices layers
+ *    (L0, L1n1, L1n0, L1p1 per slice). Binding 5 (shadowmask) stays in every
+ *    pipeline's interface, so a 1×1×1 dummy stands in while the variant is off.
  *  - PORT: Godot also creates and clears `light_dest_tex` and binds it to
- *    the primary pass as "will be unused"; it is not allocated here (the
- *    kernel declares no binding 1 — see lm_primary.wgsl).
+ *    the primary pass as "will be unused". The kernel declares no binding 1
+ *    (see lm_primary.wgsl), so nothing is bound there — but the texture
+ *    still exists: it is `light_accum_tex2`, the partner the secondary
+ *    pass ping-pongs its accumulation into (stages/indirect-light.ts).
+ *    WebGPU zeroes it on creation, which is what Godot's explicit clear does.
  *  - PORT: Godot clears the light textures to (0,0,0,0) after creating
  *    them. WebGPU textures are zero-initialized on creation, which is what
  *    empty texels keep: the kernel returns early for them.
@@ -178,6 +182,11 @@ export interface DirectLightStageOptions {
   /** The post-unocclusion G-buffer this pass samples. */
   gbuffer: GBufferTextures;
   /**
+   * ADR-0015 `USE_SH_LIGHTMAPS`: accumulate the static lights as L0/L1 SH
+   * coefficients into 4 layers per slice (Godot `p_bake_sh`). Default false.
+   */
+  shLightmaps?: boolean;
+  /**
    * Called after every submitted region with (count, total) — progress and
    * cancellation (Godot's step function). Throwing aborts the stage at that
    * region boundary.
@@ -185,11 +194,26 @@ export interface DirectLightStageOptions {
   onRegion: (count: number, total: number) => void;
 }
 
+/** The live light textures after the primary pass (Godot's three light textures). */
+export interface LightTextures {
+  /** `light_source_tex` — every light × indirect_energy × exposure: the bounce and probe passes' input. */
+  lightSource: GPUTexture;
+  /** `light_accum_tex` — the direct lightmap (4 layers per slice with SH lightmaps). */
+  lightAccum: GPUTexture;
+  /**
+   * `light_dest_tex` (== `light_accum_tex2`): zero-initialized, unused by
+   * the primary pass — the secondary pass's first ping-pong destination.
+   */
+  lightDest: GPUTexture;
+}
+
 export interface DirectLightStageOutputs {
   /** `light_source_tex` per slice (rgbah words): light × indirect_energy × exposure_normalization. */
   lightSource: ReadbackImage16F[];
   /** `light_accum_tex` per slice (rgbah words): the direct-light lightmap. */
   lightmap: ReadbackImage16F[];
+  /** Live textures for the later stages (secondary pass, probes). */
+  textures: LightTextures;
 }
 
 /**
@@ -213,8 +237,25 @@ async function directLightStageBody(gpu: GpuBake, options: DirectLightStageOptio
     TEXTURE_USAGE.RENDER_ATTACHMENT | TEXTURE_USAGE.TEXTURE_BINDING | TEXTURE_USAGE.STORAGE_BINDING |
     TEXTURE_USAGE.COPY_SRC | TEXTURE_USAGE.COPY_DST;
   const lightSize = { width, height, depthOrArrayLayers: slices };
+  // "if (p_bake_sh) { tf.array_layers *= 4; }"
+  const shLightmaps = options.shLightmaps === true;
+  const accumLayers = shLightmaps ? slices * 4 : slices;
   const lightSourceTex = registry.texture({ label: 'lightmapper-light-source', size: lightSize, format: 'rgba16float', usage: lightUsage });
-  const lightAccumTex = registry.texture({ label: 'lightmapper-light-accum', size: lightSize, format: 'rgba16float', usage: lightUsage });
+  const lightAccumTex = registry.texture({
+    label: 'lightmapper-light-accum',
+    size: { width, height, depthOrArrayLayers: accumLayers },
+    format: 'rgba16float',
+    usage: lightUsage,
+  });
+  // light_dest_tex (light_accum_tex2): cleared to (0,0,0,0) by Godot and
+  // bound to the primary pass as "will be unused" — the secondary pass's
+  // first ping-pong destination here.
+  const lightDestTex = registry.texture({
+    label: 'lightmapper-light-dest',
+    size: { width, height, depthOrArrayLayers: accumLayers },
+    format: 'rgba16float',
+    usage: lightUsage,
+  });
 
   // Binding 5 exists in every lm_primary layout (ADR-0015); with the
   // shadowmask variant off it gets a 1×1×1 stand-in.
@@ -258,7 +299,7 @@ async function directLightStageBody(gpu: GpuBake, options: DirectLightStageOptio
       entryPoint: 'main',
       constants: {
         cluster_aabb_offset_u32: gpu.clusterAabbOffsetU32,
-        USE_SH_LIGHTMAPS: 0,
+        USE_SH_LIGHTMAPS: shLightmaps ? 1 : 0,
         USE_SHADOWMASK: 0,
       },
     },
@@ -299,8 +340,15 @@ async function directLightStageBody(gpu: GpuBake, options: DirectLightStageOptio
   const lightmap: ReadbackImage16F[] = [];
   for (let i = 0; i < slices; i++) {
     lightSource.push((await readbackSlice(device, lightSourceTex, 'rgba16float', i)) as ReadbackImage16F);
+  }
+  // With SH lightmaps the accumulator holds 4 layers per slice (L0 + L1).
+  for (let i = 0; i < accumLayers; i++) {
     lightmap.push((await readbackSlice(device, lightAccumTex, 'rgba16float', i)) as ReadbackImage16F);
   }
 
-  return { lightSource, lightmap };
+  return {
+    lightSource,
+    lightmap,
+    textures: { lightSource: lightSourceTex, lightAccum: lightAccumTex, lightDest: lightDestTex },
+  };
 }

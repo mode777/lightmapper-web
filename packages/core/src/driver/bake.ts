@@ -1,5 +1,5 @@
 /**
- * The bake orchestrator — the M2/M3 subset of `LightmapperRD::bake`
+ * The bake orchestrator — the M2/M3/M4 subset of `LightmapperRD::bake`
  * (godot/modules/lightmapper_rd/lightmapper_rd.cpp @
  * 67421f36e5069e62573c44beb8dd2f8f91e065b0). License: MIT (see NOTICE.md).
  *
@@ -10,18 +10,26 @@
  *   STEP 2  acceleration structures (worker, M1 port);
  *   then    BakeParameters/global buffer assembly and the GPU stages:
  *           the G-buffer (`runGBufferStage`: raster split passes +
- *           unocclude) and the PRIMARY direct-light pass
- *           (`runDirectLightStage`, region-chunked).
+ *           unocclude), the PRIMARY direct-light pass
+ *           (`runDirectLightStage`, region-chunked), the SECONDARY
+ *           indirect-light pass (`runIndirectLightStage`, region- and
+ *           ray-chunked), the LIGHTPROBES pass (`runLightProbesStage`,
+ *           ray-chunked) and — for SH lightmaps — `_pack_l1`
+ *           (`runPackL1Stage`). The finishing passes (denoise, dilate,
+ *           blend seams) are M5.
  *
- * Two entry points share everything up to the GPU stages:
- *   bakeGBuffer      stops after the G-buffer and returns its atlases (M2);
- *   bakeDirectLight  continues with the primary pass and returns the
- *                    direct-light lightmap (M3). Later milestones extend
- *                    this path (secondary, probes, denoise, …).
+ * Three entry points share everything up to the GPU stages:
+ *   bakeGBuffer       stops after the G-buffer and returns its atlases (M2);
+ *   bakeDirectLight   continues with the primary pass and returns the
+ *                     direct-light lightmap (M3);
+ *   bakeIndirectLight continues through the secondary and probe passes and
+ *                     returns the baked lightmap and the light probes (M4).
  *
  * Progress fractions copy Godot's `p_step_function` calls (0.1 atlas,
  * 0.2 blit, 0.3+0.1·i plotting, 0.47 shaders, 0.49 unocclude, 0.5 direct
- * light, then 0.5+0.1·count/total per region) — they define the UX.
+ * light, then 0.5+0.1·count/total per region; 0.6 indirect light with
+ * 0.6+0.1·count/total per ray chunk; 0.7 light probes with
+ * 0.7+0.1·i/n per chunk; 0.9 "Retrieving textures") — they define the UX.
  * Returning `false` from `onProgress` aborts (BAKE_ERROR_USER_ABORTED).
  *
  * Resource contract (ARCHITECTURE §6): every GPU resource of a bake is
@@ -50,13 +58,34 @@ import {
   runDirectLightStage,
   type BakeQuality,
 } from './stages/direct-light.js';
-import type { ReadbackImage16F, ReadbackImage32F } from './readback.js';
+import {
+  DEFAULT_RAYS_PER_PASS,
+  createEnvironmentTexture,
+  indirectLightProgress,
+  runIndirectLightStage,
+  type EnvironmentTexture,
+} from './stages/indirect-light.js';
+import {
+  DEFAULT_RAYS_PER_PROBE_PASS,
+  QUALITY_PROBE_RAY_COUNT,
+  lightProbesProgress,
+  runLightProbesStage,
+  type BakedLightProbes,
+} from './stages/light-probes.js';
+import { runPackL1Stage } from './stages/pack-l1.js';
+import { readbackSlice, type ReadbackImage16F, type ReadbackImage32F } from './readback.js';
+import { withGpuValidation } from './error-scope.js';
+import type { GpuBake } from './gpu-bake.js';
 import type { Aabb } from '../math/aabb.js';
 
 const fr = Math.fround;
 
 /** Godot default when a mesh carries no lightmap size hint (lightmap_gi.cpp). */
 export const DEFAULT_LIGHTMAP_SIZE: readonly [number, number] = [64, 64];
+
+/** Godot `LightmapGI.bounces` default (lightmap_gi.h); the node clamps to 0..16 (`set_bounces`). */
+export const DEFAULT_BOUNCES = 3;
+export const MAX_BOUNCES = 16;
 
 /** Fixed performance knob defaults (docs/DESIGN.md §2). */
 export const MAX_TRANSPARENCY_RAYS = 8;
@@ -74,7 +103,9 @@ export interface BakeGBufferOptions {
   /** JNLM denoiser settings; null disables (drives padding + unocclude range). Default { strength: 1, range: 8 }. */
   denoise?: { strength: number; range: number } | null;
   exposureNormalization?: number;
+  /** Godot `bounces`. Uploaded in `BakeParameters` by every bake; consumed from `bakeIndirectLight` on. Default 3. */
   bounces?: number;
+  /** Godot `bounce_indirect_energy`. Uploaded by every bake; consumed from `bakeIndirectLight` on. Default 1. */
   bounceIndirectEnergy?: number;
   /** Cooperative cancellation + progress (Godot BakeStepFunc). */
   onProgress?: (fraction: number, message: string) => boolean;
@@ -88,6 +119,42 @@ export interface BakeDirectLightOptions extends BakeGBufferOptions {
   quality?: BakeQuality;
   /** Godot `rendering/lightmapping/bake_performance/region_size` (rounded up to a power of two). Default 512. */
   regionSize?: number;
+}
+
+export interface BakeIndirectLightOptions extends BakeDirectLightOptions {
+  /**
+   * Godot `LightmapGI.bounces` — how many bounces the lightmap's paths may
+   * take. 0 skips the secondary pass (the direct lightmap is returned as
+   * is); light probes still trace one bounce ("the lower limit considers the
+   * case where the lightmapper might have bounces disabled but light probes
+   * are requested"). Integer 0..16 like `LightmapGI.set_bounces`. Default 3.
+   */
+  bounces?: number;
+  /** Godot `LightmapGI.bounce_indirect_energy` — multiplier of the direct light gathered at a bounce. Default 1. */
+  bounceIndirectEnergy?: number;
+  /**
+   * Godot `LightmapGI.use_texture_for_bounces` (`USE_LIGHT_TEXTURE_FOR_BOUNCES`):
+   * read the primary pass's `light_source` at a hit instead of tracing the
+   * lights again — cheaper, and the default. Default true.
+   */
+  textureForBounces?: boolean;
+  /**
+   * Godot `rendering/lightmapping/bake_performance/max_rays_per_pass` —
+   * rays per secondary dispatch. Positive integer; default 4. Raising it
+   * means fewer dispatches on the same result (the chunks accumulate).
+   */
+  raysPerPass?: number;
+  /**
+   * Ray-count preset of the light-probe pass (64/256/512/2048, clamped to
+   * 16–8192 like Godot). Default: the same preset as `quality`.
+   */
+  probeQuality?: BakeQuality;
+  /**
+   * Godot `LightmapGI.directional` (`USE_SH_LIGHTMAPS`): L1 spherical
+   * harmonics lightmaps — four layers per atlas slice (L0, L1n1, L1n0, L1p1),
+   * packed by `lm_pack_l1.wgsl` after the bounce pass. Default false.
+   */
+  bakeDirectionalSH?: boolean;
 }
 
 export type BakeGBufferError =
@@ -151,6 +218,44 @@ export type BakeDirectLightResult =
       lightSource: ReadbackImage16F[];
       /** Ray count the pass ran with (the preset, after Godot's 16–8192 clamp). */
       rayCount: number;
+      /** Grown scene bounds used for the grid (feeds previews). */
+      bounds: Aabb;
+      /** Destroy GPU resources held by this bake (readbacks stay valid). */
+      destroy: () => void;
+    }
+  | { ok: false; error: BakeError };
+
+export type BakeIndirectLightResult =
+  | {
+      ok: true;
+      atlasSize: [number, number];
+      atlasSlices: number;
+      /** Per addMesh, in insertion order. */
+      meshRects: MeshRect[];
+      /**
+       * The baked lightmap per slice (rgbah words) — Godot's
+       * `light_accum_tex` after the secondary pass: direct + indirect light.
+       * With `bakeDirectionalSH`: four entries per atlas slice (L0, L1n1,
+       * L1n0, L1p1), after `lm_pack_l1.wgsl` (L1 as 0.5-centered ratios).
+       */
+      lightmap: ReadbackImage16F[];
+      /**
+       * `light_accum_tex` right after the primary pass: the direct light
+       * only (one entry per slice; with SH lightmaps four, raw and unpacked).
+       * `lightmap − directLight` is the indirect contribution.
+       */
+      directLight: ReadbackImage16F[];
+      /**
+       * Godot's `light_source_tex` (the `2_light_primary_*.exr` dump): every
+       * light × `indirect_energy` — what the bounce and probe passes read.
+       */
+      lightSource: ReadbackImage16F[];
+      /** Ray count the lightmap passes ran with (the preset, after Godot's 16–8192 clamp). */
+      rayCount: number;
+      /** Ray count of the probe pass (the probe preset, after the same clamp). */
+      probeRayCount: number;
+      /** The baked light probes, or null when the scene has none. */
+      probes: BakedLightProbes | null;
       /** Grown scene bounds used for the grid (feeds previews). */
       bounds: Aabb;
       /** Destroy GPU resources held by this bake (readbacks stay valid). */
@@ -247,7 +352,7 @@ export async function bakeGBuffer(
   options: BakeGBufferOptions = {},
 ): Promise<BakeGBufferResult> {
   const ctx: BakeContext = { ownedDevice: null };
-  return finishBake(ctx, runBake(scene, options, ctx, false));
+  return finishBake(ctx, runBake(scene, options, ctx, 'gbuffer'));
 }
 
 /**
@@ -260,7 +365,72 @@ export async function bakeDirectLight(
   options: BakeDirectLightOptions = {},
 ): Promise<BakeDirectLightResult> {
   const ctx: BakeContext = { ownedDevice: null };
-  return finishBake(ctx, runBake(scene, options, ctx, true));
+  return finishBake(ctx, runBake(scene, options, ctx, 'direct'));
+}
+
+/**
+ * Bake indirect light and light probes (M4): the M3 stages followed by the
+ * secondary pass (path-traced bounces, region- and ray-chunked) and the
+ * light-probe pass; returns the baked lightmap, the direct-only lightmap it
+ * was accumulated from, and the probes' SH coefficients.
+ *
+ * Godot's flow from `LightmapperRD::bake`: the secondary pass runs when
+ * `bounces > 0`; the probe pass runs whenever the scene has probes — also
+ * with bounces disabled, since each probe path takes at least one bounce;
+ * SH lightmaps are packed after the probes (`_pack_l1`). The scene's
+ * environment panorama (if any) is the light a path gathers on a miss.
+ * Same cancellation and failure contract as `bakeGBuffer`.
+ */
+export async function bakeIndirectLight(
+  scene: BakeScene,
+  options: BakeIndirectLightOptions = {},
+): Promise<BakeIndirectLightResult> {
+  const ctx: BakeContext = { ownedDevice: null };
+  // Invalid options are programming errors: fail before any work is done.
+  resolveIndirectOptions(options);
+  return finishBake(ctx, runBake(scene, options, ctx, 'indirect'));
+}
+
+/** How far `runBake` goes — one stop per public entry point. */
+type BakeDepth = 'gbuffer' | 'direct' | 'indirect';
+
+/** The M4 options after defaults and validation (Godot's node-level rules). */
+export interface IndirectOptions {
+  bounces: number;
+  bounceIndirectEnergy: number;
+  textureForBounces: boolean;
+  raysPerPass: number;
+  /** The probe preset, falling back to the lightmap preset. */
+  probeQuality: BakeQuality;
+  bakeDirectionalSH: boolean;
+}
+
+/**
+ * Apply the Godot defaults to the M4 options and validate them the way the
+ * `LightmapGI` node does. (Exported for unit tests.)
+ */
+export function resolveIndirectOptions(options: BakeIndirectLightOptions): IndirectOptions {
+  const bounces = options.bounces ?? DEFAULT_BOUNCES;
+  // LightmapGI::set_bounces: ERR_FAIL_COND(p_bounces < 0 || p_bounces > 16)
+  if (!Number.isInteger(bounces) || bounces < 0 || bounces > MAX_BOUNCES) {
+    throw new RangeError(`bounces: ${bounces} is not an integer in 0..${MAX_BOUNCES} (Godot: LightmapGI.set_bounces)`);
+  }
+  const bounceIndirectEnergy = options.bounceIndirectEnergy ?? 1;
+  if (!Number.isFinite(bounceIndirectEnergy) || bounceIndirectEnergy < 0) {
+    throw new RangeError(`bounceIndirectEnergy: ${bounceIndirectEnergy} is not a finite non-negative number`);
+  }
+  const raysPerPass = options.raysPerPass ?? DEFAULT_RAYS_PER_PASS;
+  if (!Number.isInteger(raysPerPass) || raysPerPass < 1) {
+    throw new RangeError(`raysPerPass: ${raysPerPass} is not a positive integer`);
+  }
+  return {
+    bounces,
+    bounceIndirectEnergy,
+    textureForBounces: options.textureForBounces ?? true,
+    raysPerPass,
+    probeQuality: options.probeQuality ?? options.quality ?? 'medium',
+    bakeDirectionalSH: options.bakeDirectionalSH ?? false,
+  };
 }
 
 /**
@@ -268,7 +438,7 @@ export async function bakeDirectLight(
  * thrown signals free a device this bake created (a caller's device is
  * never touched); a successful result takes the device over.
  */
-async function finishBake<T extends BakeGBufferResult | BakeDirectLightResult>(
+async function finishBake<T extends BakeGBufferResult | BakeDirectLightResult | BakeIndirectLightResult>(
   ctx: BakeContext,
   body: Promise<T>,
 ): Promise<T> {
@@ -288,14 +458,15 @@ async function finishBake<T extends BakeGBufferResult | BakeDirectLightResult>(
   return result;
 }
 
-async function runBake(scene: BakeScene, options: BakeDirectLightOptions, ctx: BakeContext, throughDirect: false): Promise<BakeGBufferResult>;
-async function runBake(scene: BakeScene, options: BakeDirectLightOptions, ctx: BakeContext, throughDirect: true): Promise<BakeDirectLightResult>;
+async function runBake(scene: BakeScene, options: BakeDirectLightOptions, ctx: BakeContext, depth: 'gbuffer'): Promise<BakeGBufferResult>;
+async function runBake(scene: BakeScene, options: BakeDirectLightOptions, ctx: BakeContext, depth: 'direct'): Promise<BakeDirectLightResult>;
+async function runBake(scene: BakeScene, options: BakeIndirectLightOptions, ctx: BakeContext, depth: 'indirect'): Promise<BakeIndirectLightResult>;
 async function runBake(
   scene: BakeScene,
-  options: BakeDirectLightOptions,
+  options: BakeIndirectLightOptions,
   ctx: BakeContext,
-  throughDirect: boolean,
-): Promise<BakeGBufferResult | BakeDirectLightResult> {
+  depth: BakeDepth,
+): Promise<BakeGBufferResult | BakeDirectLightResult | BakeIndirectLightResult> {
   const bias = options.bias ?? 0.01;
   const supersampling = options.supersampling ?? 1;
   const atlasMaxSize = options.atlasMaxSize ?? 2048;
@@ -432,7 +603,7 @@ async function runBake(
     envTransform: envTransform12(scene.environment?.rotation),
     atlasSize: [layout.atlasSize[0], layout.atlasSize[1]],
     exposureNormalization: options.exposureNormalization ?? 1,
-    bounces: options.bounces ?? 3,
+    bounces: options.bounces ?? DEFAULT_BOUNCES,
     bounceIndirectEnergy: options.bounceIndirectEnergy ?? 1,
     shadowmaskLightIdx: -1,
     transparencyRays: MAX_TRANSPARENCY_RAYS,
@@ -470,7 +641,7 @@ async function runBake(
       deviceLost,
     ]);
     const gbuffer = await Promise.race([
-      runGBufferStage(gpu, { denoiserRange, readback: !throughDirect }),
+      runGBufferStage(gpu, { denoiserRange, readback: depth === 'gbuffer' }),
       deviceLost,
     ]);
 
@@ -497,7 +668,7 @@ async function runBake(
       };
     };
 
-    if (!throughDirect) {
+    if (depth === 'gbuffer') {
       return {
         ok: true,
         atlasSize: layout.atlasSize,
@@ -513,6 +684,10 @@ async function runBake(
 
     /* PRIMARY (direct) LIGHT PASS */
 
+    // The M4 options, validated (bakeIndirectLight resolved them before any
+    // work; the earlier entry points only upload the two scalar fields).
+    const indirect = depth === 'indirect' ? resolveIndirectOptions(options) : null;
+
     step(0.5, 'Plot direct lighting');
     // Set ray count to the quality used for direct light and bounces.
     const rayCount = clampRayCount(QUALITY_RAY_COUNT[options.quality ?? 'medium']);
@@ -522,6 +697,7 @@ async function runBake(
         denoiserRange,
         regions: planRegions(layout.atlasSize, options.regionSize ?? DEFAULT_REGION_SIZE),
         gbuffer: gbuffer.textures,
+        shLightmaps: indirect?.bakeDirectionalSH ?? false,
         onRegion: (count, total) => {
           const progress = directLightProgress(count, total);
           step(progress.fraction, progress.message);
@@ -530,14 +706,131 @@ async function runBake(
       deviceLost,
     ]);
 
+    // (Only the 'indirect' depth gets past this return.)
+    if (depth === 'direct' || indirect === null) {
+      return {
+        ok: true,
+        atlasSize: layout.atlasSize,
+        atlasSlices: layout.atlasSlices,
+        meshRects,
+        lightmap: direct.lightmap,
+        lightSource: direct.lightSource,
+        rayCount,
+        bounds,
+        destroy: takeDevice(),
+      };
+    }
+
+    /* SECONDARY (indirect) LIGHT PASS(ES) */
+
+    // Godot creates the panorama texture with all the others; here it is
+    // created when the first pass that can miss the scene needs it.
+    let environment: EnvironmentTexture | undefined;
+    const environmentFor = (): EnvironmentTexture => {
+      environment ??= createEnvironmentTexture(gpu, scene.environment?.panorama);
+      return environment;
+    };
+
+    // light_accum_tex: the texture the lightmap lives in.
+    let lightmapTex = direct.textures.lightAccum;
+    if (indirect.bounces > 0) {
+      step(0.6, 'Integrate indirect lighting');
+      const secondary = await Promise.race([
+        runIndirectLightStage(gpu, {
+          rayCount,
+          denoiserRange,
+          regions: planRegions(layout.atlasSize, options.regionSize ?? DEFAULT_REGION_SIZE),
+          raysPerPass: indirect.raysPerPass,
+          gbuffer: gbuffer.textures,
+          lightSource: direct.textures.lightSource,
+          accumPair: [direct.textures.lightAccum, direct.textures.lightDest],
+          environment: environmentFor(),
+          textureForBounces: indirect.textureForBounces,
+          shLightmaps: indirect.bakeDirectionalSH,
+          onDispatch: (count, total) => {
+            const progress = indirectLightProgress(count, total);
+            step(progress.fraction, progress.message);
+          },
+        }),
+        deviceLost,
+      ]);
+      lightmapTex = secondary.accum;
+      if (!indirect.bakeDirectionalSH) {
+        // Nothing reads the stale half of the ping-pong pair any more
+        // (the denoise / dilate passes of M5 will want it back).
+        registry.destroyTexture(secondary.stale);
+      }
+    }
+
+    /* LIGHTPROBES */
+
+    // Godot: "if (probe_positions.size())" — probe positions include the
+    // endpoint probes it always creates, so this rarely skips.
+    const probePositions = new Float32Array(probesBytes);
+    const probeRayCount = clampRayCount(QUALITY_PROBE_RAY_COUNT[indirect.probeQuality]);
+    let probes: BakedLightProbes | null = null;
+    if (probePositions.length > 0) {
+      const env = environmentFor();
+      step(0.7, 'Baking light probes');
+      probes = await Promise.race([
+        runLightProbesStage(gpu, {
+          probePositions,
+          probeRayCount,
+          raysPerPass: DEFAULT_RAYS_PER_PROBE_PASS,
+          denoiserRange,
+          lightSource: direct.textures.lightSource,
+          environment: env,
+          textureForBounces: indirect.textureForBounces,
+          onDispatch: (i, rayIterations) => {
+            const progress = lightProbesProgress(i, rayIterations);
+            step(progress.fraction, progress.message);
+          },
+        }),
+        deviceLost,
+      ]);
+    }
+    // The indirect passes were the last readers of the panorama and of
+    // light_source_tex (its readback was taken by the primary stage).
+    if (environment !== undefined) {
+      registry.destroyTexture(environment.texture);
+    }
+    registry.destroyTexture(direct.textures.lightSource);
+
+    /* PACK L1 COEFFICIENTS (SH lightmaps) */
+
+    if (indirect.bakeDirectionalSH) {
+      // SWAP(light_accum_tex, light_accum_tex2); _pack_l1(source, dest)
+      const packed = direct.textures.lightDest === lightmapTex ? direct.textures.lightAccum : direct.textures.lightDest;
+      await Promise.race([
+        runPackL1Stage(gpu, { source: lightmapTex, dest: packed, denoiserRange }),
+        deviceLost,
+      ]);
+      lightmapTex = packed;
+    }
+
+    /* readback (DEBUG_TEXTURES `4_light_secondary_*`) */
+
+    step(0.9, 'Retrieving textures');
+    const shLayers = indirect.bakeDirectionalSH ? 4 : 1;
+    const lightmap = await withGpuValidation(device, 'Lightmap readback', async () => {
+      const out: ReadbackImage16F[] = [];
+      for (let i = 0; i < layout.atlasSlices * shLayers; i++) {
+        out.push((await readbackSlice(device, lightmapTex, 'rgba16float', i)) as ReadbackImage16F);
+      }
+      return out;
+    });
+
     return {
       ok: true,
       atlasSize: layout.atlasSize,
       atlasSlices: layout.atlasSlices,
       meshRects,
-      lightmap: direct.lightmap,
+      lightmap,
+      directLight: direct.lightmap,
       lightSource: direct.lightSource,
       rayCount,
+      probeRayCount,
+      probes,
       bounds,
       destroy: takeDevice(),
     };

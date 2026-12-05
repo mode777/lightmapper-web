@@ -1,6 +1,7 @@
 /**
- * Texture readback — the port of Godot's `rd->texture_get_data(tex, slice)`
- * usage in the bake flow (and the `DEBUG_TEXTURES` dumps).
+ * Texture and buffer readback — the port of Godot's
+ * `rd->texture_get_data(tex, slice)` / `rd->buffer_get_data(buffer)` usage
+ * in the bake flow (and the `DEBUG_TEXTURES` dumps).
  *
  * Provenance (semantics): godot/modules/lightmapper_rd/lightmapper_rd.cpp @
  * 67421f36e5069e62573c44beb8dd2f8f91e065b0. Godot copies each slice out of
@@ -113,4 +114,35 @@ export async function readbackSlice(
   staging.destroy();
 
   return { width, height, data } as ReadbackImage32F | ReadbackImage16F | ReadbackImage8;
+}
+
+/**
+ * Read a buffer back — the port of `rd->buffer_get_data(light_probe_buffer)`
+ * (the light-probe SH values): `size` bytes through a MAP_READ staging
+ * buffer. Returns a fresh ArrayBuffer (the staging buffer is freed).
+ */
+export async function readbackBuffer(
+  device: GPUDevice,
+  buffer: GPUBuffer,
+  size: number,
+  label = 'lightmapper-readback',
+): Promise<ArrayBuffer> {
+  const staging = device.createBuffer({
+    label: `${label}-buffer`,
+    size,
+    usage: BUFFER_USAGE.COPY_DST | BUFFER_USAGE.MAP_READ,
+  });
+
+  const encoder = device.createCommandEncoder({ label });
+  encoder.copyBufferToBuffer(buffer, 0, staging, 0, size);
+  device.queue.submit([encoder.finish()]);
+  await device.queue.onSubmittedWorkDone();
+  await staging.mapAsync(MAP_MODE.READ);
+
+  // The mapping dies with unmap() — copy out.
+  const data = staging.getMappedRange().slice(0);
+  staging.unmap();
+  staging.destroy();
+
+  return data;
 }
