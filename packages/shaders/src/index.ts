@@ -15,10 +15,14 @@ import lmCommonIncSource from '../wgsl/lm_common_inc.wgsl?raw';
 import lmTraceIncSource from '../wgsl/lm_trace_inc.wgsl?raw';
 import lmParamsIncSource from '../wgsl/lm_params_inc.wgsl?raw';
 import lmDirectLightIncSource from '../wgsl/lm_direct_light_inc.wgsl?raw';
+import lmIndirectLightIncSource from '../wgsl/lm_indirect_light_inc.wgsl?raw';
 import lmDilateSource from '../wgsl/lm_dilate.wgsl?raw';
 import lmPrimarySource from '../wgsl/lm_primary.wgsl?raw';
 import lmRasterSource from '../wgsl/lm_raster.wgsl?raw';
 import lmUnoccludeSource from '../wgsl/lm_unocclude.wgsl?raw';
+import lmSecondarySource from '../wgsl/lm_secondary.wgsl?raw';
+import lmLightProbesSource from '../wgsl/lm_light_probes.wgsl?raw';
+import lmPackL1Source from '../wgsl/lm_pack_l1.wgsl?raw';
 
 /** Include-name → source for every shared snippet. */
 const INCLUDES: Record<string, string> = {
@@ -26,6 +30,7 @@ const INCLUDES: Record<string, string> = {
   'lm_trace_inc.wgsl': lmTraceIncSource,
   'lm_params_inc.wgsl': lmParamsIncSource,
   'lm_direct_light_inc.wgsl': lmDirectLightIncSource,
+  'lm_indirect_light_inc.wgsl': lmIndirectLightIncSource,
 };
 
 /** Matches `#include "name.wgsl"` lines (same rule as tools/wgsl-check). */
@@ -66,14 +71,17 @@ export function resolveIncludes(source: string): string {
 /** Shared declarations (port of `lm_common_inc.glsl`). Not a kernel. */
 export const lmCommonInc = lmCommonIncSource;
 
-/** Shared ray-traversal core (`ray_hits_triangle`, `ray_box_test`, `trace_ray`). Not a kernel. */
+/** Shared ray-traversal core (`ray_hits_triangle`, `ray_box_test`, `trace_ray`, its hit queries). Not a kernel. */
 export const lmTraceInc = lmTraceIncSource;
 
 /** Shared compute `Params` push constant (group 2, ADR-0003). Not a kernel. */
 export const lmParamsInc = lmParamsIncSource;
 
-/** Shared direct-light tracing (`trace_direct_light`, RNG, sample disks). Not a kernel. */
+/** Shared direct-light tracing (`trace_direct_light`, RNG, direction generators, sample disks). Not a kernel. */
 export const lmDirectLightInc = lmDirectLightIncSource;
+
+/** Shared indirect-light path loop (`trace_indirect_light`, `trace_environment_color`; declares `source_light`). Not a kernel. */
+export const lmIndirectLightInc = lmIndirectLightIncSource;
 
 /** G-buffer raster kernel (split pass A/B + edge expansion), render pipelines. */
 export const lmRaster = resolveIncludes(lmRasterSource);
@@ -83,6 +91,15 @@ export const lmUnocclude = resolveIncludes(lmUnoccludeSource);
 
 /** Direct-light kernel (MODE_DIRECT_LIGHT), compute 8×8. */
 export const lmPrimary = resolveIncludes(lmPrimarySource);
+
+/** Indirect-light (bounce) kernel (MODE_BOUNCE_LIGHT), compute 8×8 — ray-chunked, ping-pong accumulation. */
+export const lmSecondary = resolveIncludes(lmSecondarySource);
+
+/** Light-probe kernel (MODE_LIGHT_PROBES), compute 64×1. */
+export const lmLightProbes = resolveIncludes(lmLightProbesSource);
+
+/** SH L0/L1 packing kernel (MODE_PACK_L1_COEFFS), compute 8×8. */
+export const lmPackL1 = resolveIncludes(lmPackL1Source);
 
 /** Dilate kernel (MODE_DILATE), compute 8×8 — the reference port. */
 export const lmDilate = resolveIncludes(lmDilateSource);

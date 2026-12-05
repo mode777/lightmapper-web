@@ -1,13 +1,16 @@
 // lm_direct_light_inc.wgsl — WebGPU port of the direct-light section of
-// Godot's lightmapper compute shader: the PCG hash RNG, omni-light
-// attenuation, the Halton texel / Vogel light sample disks and
-// `trace_direct_light` — the per-texel, per-light shading with
+// Godot's lightmapper compute shader: the PCG hash RNG, the sample-direction
+// generators, omni-light attenuation, the Halton texel / Vogel light sample
+// disks and `trace_direct_light` — the per-texel, per-light shading with
 // anti-aliasing, soft shadows and transparency.
 //
 // Provenance: godot/modules/lightmapper_rd/lm_compute.glsl @
 // 67421f36e5069e62573c44beb8dd2f8f91e065b0 (Nov 20, 2026) — `hash`,
-// `random_seed`, `randomize`, `PI` (the unconditional common section) and
-// the whole `#if defined(MODE_DIRECT_LIGHT) || defined(MODE_BOUNCE_LIGHT) ||
+// `random_seed`, `randomize`, `PI`,
+// `generate_hemisphere_cosine_weighted_direction`,
+// `generate_sphere_uniform_direction`, `generate_ray_dir_from_normal`
+// (the unconditional common section, complete) and the whole
+// `#if defined(MODE_DIRECT_LIGHT) || defined(MODE_BOUNCE_LIGHT) ||
 // defined(MODE_LIGHT_PROBES)` block: `get_omni_attenuation`, `AA_SAMPLES`,
 // `halton_map`, `get_vogel_disk`, `trace_direct_light`.
 // License: MIT — Godot Engine contributors. See NOTICE.md.
@@ -15,7 +18,10 @@
 // Why an include: upstream compiles this section into three kernels —
 // primary (M3), secondary without USE_LIGHT_TEXTURE_FOR_BOUNCES and the
 // light probes (M4). Every one of those ports includes this file, so the
-// port exists exactly once (lm_compute.glsl's `#if` block, 1:1).
+// port exists exactly once (lm_compute.glsl's common section + `#if`
+// block, 1:1). The direction generators were added with M4: the bounce
+// kernel samples its paths with `generate_ray_dir_from_normal`, the probe
+// kernel with `generate_sphere_uniform_direction`.
 //
 // PORT notes:
 //  - GLSL `inout`/`out` parameters become `ptr<function, T>` arguments.
@@ -30,6 +36,11 @@
 //    and spot lights take the same `else` branch they take upstream.
 //  - `p_position` is assigned by the hard-shadow branch (a copy, `in`
 //    parameter in GLSL) → local `var`.
+//  - `mat3(tangent, bitangent, normal)` takes its vectors as COLUMNS; so
+//    does `mat3x3<f32>(…)` — `normal_mat * dir` is the same product.
+//  - GLSL evaluates the two `randomize` calls of a generator in source
+//    order; so do the `let`s here (the order in which the RNG is consumed
+//    is part of the port — it decides which paths a seed produces).
 
 #include "lm_common_inc.wgsl"
 #include "lm_trace_inc.wgsl"
@@ -55,6 +66,31 @@ fn randomize(value: ptr<function, u32>) -> f32 {
 }
 
 const PI: f32 = 3.14159265;
+
+// http://www.realtimerendering.com/raytracinggems/unofficial_RayTracingGems_v1.4.pdf (chapter 15)
+fn generate_hemisphere_cosine_weighted_direction(r_noise: ptr<function, u32>) -> vec3<f32> {
+  let noise1 = randomize(r_noise);
+  let noise2 = randomize(r_noise) * 2.0 * PI;
+
+  return vec3<f32>(sqrt(noise1) * cos(noise2), sqrt(noise1) * sin(noise2), sqrt(1.0 - noise1));
+}
+
+// Distribution generation adapted from "Generating uniformly distributed numbers on a sphere"
+// <http://corysimon.github.io/articles/uniformdistn-on-sphere/>
+fn generate_sphere_uniform_direction(r_noise: ptr<function, u32>) -> vec3<f32> {
+  let theta = 2.0 * PI * randomize(r_noise);
+  let phi = acos(1.0 - 2.0 * randomize(r_noise));
+  return vec3<f32>(sin(phi) * cos(theta), sin(phi) * sin(theta), cos(phi));
+}
+
+fn generate_ray_dir_from_normal(normal: vec3<f32>, r_noise: ptr<function, u32>) -> vec3<f32> {
+  // GLSL `abs(normal.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0)`.
+  let v0 = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(normal.z) < 0.999);
+  let tangent = normalize(cross(v0, normal));
+  let bitangent = normalize(cross(tangent, normal));
+  let normal_mat = mat3x3<f32>(tangent, bitangent, normal);
+  return normal_mat * generate_hemisphere_cosine_weighted_direction(r_noise);
+}
 
 fn get_omni_attenuation(p_distance: f32, inv_range: f32, decay: f32) -> f32 {
   var nd = p_distance * inv_range;

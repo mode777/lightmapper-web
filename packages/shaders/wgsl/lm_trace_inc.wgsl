@@ -1,13 +1,15 @@
 // lm_trace_inc.wgsl — WebGPU port of Godot's lightmapper ray-traversal
 // core: the shared `ray_hits_triangle` / `ray_box_test` / `trace_ray`
-// functions used by the unocclude, primary and secondary kernels.
+// functions used by the unocclude, primary, secondary and light-probe
+// kernels.
 //
 // Provenance: godot/modules/lightmapper_rd/lm_compute.glsl @
 // 67421f36e5069e62573c44beb8dd2f8f91e065b0 (Nov 20, 2026) — functions
 // `ray_hits_triangle`, `ray_box_test`, `trace_ray`,
-// `trace_ray_closest_hit_distance`, `trace_ray_closest_hit_triangle_albedo_alpha`
-// (verbatim from the unconditional common section that every version of
-// lm_compute.glsl shares).
+// `trace_ray_closest_hit_triangle`, `trace_ray_closest_hit_distance`,
+// `trace_ray_closest_hit_triangle_albedo_alpha` (verbatim from the
+// unconditional common section that every version of lm_compute.glsl
+// shares).
 // License: MIT — Godot Engine contributors. See NOTICE.md.
 //
 // PORT notes:
@@ -257,6 +259,20 @@ fn trace_ray(
   }
 
   return RAY_MISS;
+}
+
+// Closest hit with the hit triangle and its barycentrics — the query of
+// `trace_indirect_light` (lm_indirect_light_inc.wgsl), which gathers
+// albedo, emission and light at the hit through them.
+fn trace_ray_closest_hit_triangle(
+  p_from: vec3<f32>,
+  p_to: vec3<f32>,
+  r_triangle: ptr<function, u32>,
+  r_barycentric: ptr<function, vec3<f32>>,
+) -> u32 {
+  var hit_distance: f32;
+  var normal: vec3<f32>;
+  return trace_ray(p_from, p_to, false, &hit_distance, &normal, r_triangle, r_barycentric);
 }
 
 fn trace_ray_closest_hit_distance(
