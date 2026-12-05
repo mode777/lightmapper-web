@@ -95,6 +95,52 @@ function createGpuBakeBody(
   registry: GpuResourceRegistry,
   inputs: GpuBakeInputs,
 ): GpuBake {
+  /* --- pre-flight: refuse inputs WebGPU cannot upload (ADR-0016) ------- */
+
+  const a = inputs.accel;
+
+  if (a.triangleIndices.length === 0 && a.triangles.byteLength > 0) {
+    // GODOT-QUIRK, an upstream fragility (docs/PORTING_PLAYBOOK.md §9.5). A
+    // lone flat mesh sits exactly on the split planes of the acceleration
+    // bounds at every level of the grid recursion; whether
+    // `triangle_box_overlap` accepts the touching cells then depends on a
+    // few float32 rounding units in the bounds (which include the 8 endpoint
+    // probes Godot always creates — that moves them off round values). When
+    // it rejects, the grid holds no triangle at all. Godot uploads an empty
+    // index buffer and bakes on — without a single ray hit. Fail instead.
+    throw new Error(
+      `createGpuBake: the acceleration grid contains none of the scene's ` +
+        `${a.triangles.byteLength / STRUCT_SIZES.triangle} triangle(s) — the lightmapper would trace nothing ` +
+        `(no shadows, no un-occlusion). This is Godot's own float32 fragility with geometry that lies exactly ` +
+        `on the acceleration bounds' split planes, which a lone flat mesh always does ` +
+        `(docs/PORTING_PLAYBOOK.md §9.5). Add geometry off that plane, or move the mesh by a small amount. ` +
+        `Bounds ${JSON.stringify(a.bounds)}.`,
+    );
+  }
+
+  // WebGPU forbids zero-sized storage bindings, but reports it only when the
+  // bind group is created ("Binding size for [Buffer …] is zero") — a
+  // baffling message that hides which input is empty. Fail here instead.
+  const required: Array<[string, ArrayBufferView | ArrayBuffer]> = [
+    ['vertex', a.vertices],
+    ['triangle', a.triangles],
+    ['triangle index', a.triangleIndices],
+    ['light', inputs.lightsBytes],
+    ['cluster data', inputs.clusterData.buffer],
+  ];
+  for (const [name, data] of required) {
+    if (data.byteLength === 0) {
+      throw new Error(
+        `createGpuBake: the ${name} buffer would be empty — WebGPU forbids zero-sized storage bindings. ` +
+          `Acceleration structure: ${a.vertices.byteLength} B vertices, ${a.triangles.byteLength} B triangles, ` +
+          `${a.triangleIndices.byteLength} B triangle indices (${a.triangleIndices.length} entries), ` +
+          `${a.clusterIndices.byteLength} B cluster indices, ${a.clusterAabbs.byteLength} B cluster AABBs, ` +
+          `grid ${a.gridSize}³, bounds ${JSON.stringify(a.bounds)}, triangles per slice ` +
+          `${JSON.stringify(a.sliceTriangleCount)}`,
+      );
+    }
+  }
+
   const [width, height] = inputs.atlasSize;
   const slices = inputs.atlasSlices;
 
