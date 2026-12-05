@@ -48,10 +48,12 @@ export function fakeDevice(): {
 export type FakeLogEntry =
   | { t: 'scope'; action: 'push' | 'pop' }
   | { t: 'write'; offset: number; /** First 32 bytes of the write (a `Params` struct fits). */ head: Uint8Array }
-  | { t: 'bind'; pass: 'compute' | 'render'; group: number; dynamic: number | undefined }
+  | { t: 'bind'; pass: 'compute' | 'render'; group: number; dynamic: number | undefined; /** The bind group object handed to setBindGroup. */ bindGroup: unknown }
   | { t: 'dispatch'; encoder: string | undefined; x: number; y: number }
   | { t: 'draw'; count: number }
   | { t: 'copy' } // readback copyTextureToBuffer
+  | { t: 'copyBuffer'; encoder: string | undefined; /** Bytes requested by copyBufferToBuffer. */ size: number }
+  | { t: 'externalCopy'; /** Bytes of the destination texture. */ label: unknown } // queue.copyExternalImageToTexture (environment ImageBitmap)
   | { t: 'submit'; encoder: string | undefined }
   | { t: 'workDone' };
 
@@ -80,10 +82,14 @@ export interface FakeGpuRecorder {
   log: FakeLogEntry[];
   /** Textures by creation order. */
   textures: FakeTexture[];
+  /** Buffers by creation order. */
+  buffers: FakeBuffer[];
   /** Bind group layouts / bind groups / pipelines / shader modules in creation order. */
   bindGroupLayouts: GPUBindGroupLayoutDescriptor[];
   bindGroups: GPUBindGroupDescriptor[];
   pipelines: Array<GPURenderPipelineDescriptor | GPUComputePipelineDescriptor>;
+  /** The device's enabled features (empty unless a test adds some). */
+  features: Set<string>;
   /** Current device error-scope stack depth. */
   scopeDepth(): number;
   /** How often `device.destroy()` was called. */
@@ -103,10 +109,12 @@ export interface FakeGpuRecorder {
 export function recordingDevice(): FakeGpuRecorder {
   const objects: FakeObject[] = [];
   const textures: FakeTexture[] = [];
+  const buffers: FakeBuffer[] = [];
   const log: FakeLogEntry[] = [];
   const bindGroupLayouts: GPUBindGroupLayoutDescriptor[] = [];
   const bindGroups: GPUBindGroupDescriptor[] = [];
   const pipelines: Array<GPURenderPipelineDescriptor | GPUComputePipelineDescriptor> = [];
+  const features = new Set<string>();
   let scopeDepth = 0;
   let pendingError: string | null = null;
   let lost = false;
@@ -124,8 +132,8 @@ export function recordingDevice(): FakeGpuRecorder {
 
   const makePass = (kind: 'compute' | 'render', encoderLabel: string | undefined) => ({
     setPipeline: () => undefined,
-    setBindGroup: (index: number, _bindGroup: unknown, dynamicOffsets?: number[]) => {
-      log.push({ t: 'bind', pass: kind, group: index, dynamic: dynamicOffsets?.[0] });
+    setBindGroup: (index: number, bindGroup: unknown, dynamicOffsets?: number[]) => {
+      log.push({ t: 'bind', pass: kind, group: index, dynamic: dynamicOffsets?.[0], bindGroup });
     },
     dispatchWorkgroups: (x: number, y = 1) => log.push({ t: 'dispatch', encoder: encoderLabel, x, y }),
     draw: (count: number) => log.push({ t: 'draw', count }),
@@ -133,6 +141,7 @@ export function recordingDevice(): FakeGpuRecorder {
   });
 
   const device = {
+    features,
     pushErrorScope: () => {
       scopeDepth++;
       log.push({ t: 'scope', action: 'push' });
@@ -161,6 +170,7 @@ export function recordingDevice(): FakeGpuRecorder {
       buffer.mapAsync = async () => undefined;
       buffer.getMappedRange = () => new ArrayBuffer(descriptor.size);
       buffer.unmap = () => undefined;
+      buffers.push(buffer);
       return buffer;
     },
     createSampler: (descriptor?: GPUSamplerDescriptor) => ({ descriptor }),
@@ -188,6 +198,8 @@ export function recordingDevice(): FakeGpuRecorder {
         beginComputePass: () => makePass('compute', encoderLabel),
         beginRenderPass: () => makePass('render', encoderLabel),
         copyTextureToBuffer: () => log.push({ t: 'copy' }),
+        copyBufferToBuffer: (_src: unknown, _srcOffset: number, _dst: unknown, _dstOffset: number, size: number) =>
+          log.push({ t: 'copyBuffer', encoder: encoderLabel, size }),
         finish: () => ({ encoder: encoderLabel }),
       };
     },
@@ -199,6 +211,7 @@ export function recordingDevice(): FakeGpuRecorder {
         log.push({ t: 'write', offset, head });
       },
       writeTexture: () => undefined,
+      copyExternalImageToTexture: (_src: unknown, dest: { texture?: FakeTexture }) => log.push({ t: 'externalCopy', label: dest.texture?.descriptor }),
       submit: (buffers: Array<{ encoder?: string }>) => {
         log.push({ t: 'submit', encoder: buffers[0]?.encoder });
       },
@@ -219,9 +232,11 @@ export function recordingDevice(): FakeGpuRecorder {
     objects,
     log,
     textures,
+    buffers,
     bindGroupLayouts,
     bindGroups,
     pipelines,
+    features,
     scopeDepth: () => scopeDepth,
     /** How often `device.destroy()` was called. */
     deviceDestroyed: () => destroyCount.count,
