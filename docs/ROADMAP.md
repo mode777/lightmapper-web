@@ -131,8 +131,9 @@ Everything here is unit-testable without a GPU.
 - [x] Demo upgrade: bake direct-only lightmap of the fixture scene, render
       result in-page (2D view of the atlas slices, live exposure)
 - Notes: the kernel's `USE_SH_LIGHTMAPS` / `USE_SHADOWMASK` variants are
-      compiled in as pipeline override constants (ADR-0015) — off for now,
-      wired by M4/M5. One orchestrator, one entry point per milestone
+      compiled in as pipeline override constants (ADR-0015) — naga-validated
+      but not yet executed on a GPU; the driver support (4× accum layers,
+      shadowmask texture) lands with M4/M5. One orchestrator, one entry point per milestone
       (`bakeDirectLight`, ADR-0017); the shared per-bake GPU state lives in
       `driver/gpu-bake.ts`. Upstream's binding 1 ("will be unused") is not
       declared, so no `light_dest_tex` exists in the primary pass.

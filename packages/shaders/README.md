@@ -53,7 +53,7 @@ See `docs/PORTING_PLAYBOOK.md` and `docs/DESIGN.md §5` for the full contract:
 |---|---|---|
 | `lm_dilate.wgsl` | `lm_compute.glsl#dilate` | ✅ ported (reference example) |
 | `lm_unocclude.wgsl` | `lm_compute.glsl#unocclude` | ✅ ported (M2) — ping-pong (sampled sources + write-only destinations; upstream's read_write rgba32f images are not portable) |
-| `lm_primary.wgsl` | `lm_compute.glsl#primary` | ✅ ported (M3) — `USE_SH_LIGHTMAPS` / `USE_SHADOWMASK` as override constants (ADR-0015); upstream binding 1 ("will be unused") not declared; verified analytically on software WebGPU (`tools/verify-demo-remote.py --stage m3`) |
+| `lm_primary.wgsl` | `lm_compute.glsl#primary` | ✅ ported (M3) — `USE_SH_LIGHTMAPS` / `USE_SHADOWMASK` as override constants (ADR-0015; **compiled and naga-validated, not yet executed on a GPU** — the driver support lands with M4/M5); upstream binding 1 ("will be unused") not declared; verified analytically on software WebGPU (`tools/verify-demo-remote.py --stage m3`) |
 | `lm_secondary.wgsl` | `lm_compute.glsl#secondary` | ⬜ M4 |
 | `lm_light_probes.wgsl` | `lm_compute.glsl#light_probes` | ⬜ M4 |
 | `lm_pack_l1.wgsl` | `lm_compute.glsl#pack_coeffs` | ⬜ M5 |
