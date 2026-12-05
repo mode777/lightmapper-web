@@ -137,9 +137,9 @@ a {
   color: var(--muted);
 }
 
-/* M2 stage runner */
+/* Stage runners (M2 G-buffer, M3 direct light) */
 
-#run-m2 {
+.stage-button {
   font: inherit;
   font-weight: 600;
   color: #06251e;
@@ -150,12 +150,40 @@ a {
   cursor: pointer;
 }
 
-#run-m2:disabled {
+.stage-button.secondary {
+  color: var(--text);
+  background: var(--card);
+  border: 1px solid #2a323d;
+}
+
+.stage-button:disabled {
   opacity: 0.45;
   cursor: wait;
 }
 
-#m2-status {
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem 1.25rem;
+  margin: 0 0 0.75rem;
+}
+
+.controls label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.9rem;
+  color: var(--muted);
+}
+
+.controls output {
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  min-width: 2.2em;
+}
+
+.stage-status {
   min-height: 1.4em;
 }
 
@@ -183,7 +211,7 @@ a {
   background: #000;
 }
 
-#m2-output h3 {
+.stage-output h3 {
   margin: 0.75rem 0 0.5rem;
   font-size: 0.95rem;
 }
