@@ -5,15 +5,18 @@ package that bakes lightmap atlases and light probes for arbitrary scenes —
 no engine, no server, no native build step. Feed it meshes, lights and an
 environment; get HDR lightmaps back.
 
-> Status: **M2 done** — the CPU data plane (scene model, unwrap via xatlas,
+> Status: **M3 done** — the CPU data plane (scene model, unwrap via xatlas,
 > atlas packer, acceleration structure) is byte-verified against C++
-> extractions of the upstream code, and the first GPU stage is live: the
-> G-buffer raster (split passes + edge expansion) and the un-occlusion kernel
-> run on WebGPU and are checked analytically against the demo fixture on a
-> software-WebGPU browser. Next: direct lighting (M3). See the
-> [roadmap](docs/ROADMAP.md) for the path to a working browser demo.
+> extractions of the upstream code, and two GPU stages are live: the
+> G-buffer (split raster passes + edge expansion, un-occlusion) and the
+> **direct-light pass** (Halton texel anti-aliasing, Vogel-disk soft shadows,
+> transparency). Both run on WebGPU and are checked analytically against
+> closed-form expectations on a software-WebGPU browser. Next: indirect
+> light + probes (M4). See the [roadmap](docs/ROADMAP.md) for the path to a
+> working browser demo.
 >
-> 🎬 **Live demo (WebGPU probe + M2 G-buffer stage):** https://mode777.github.io/lightmapper-web/
+> 🎬 **Live demo (WebGPU probe + M2 G-buffer + M3 direct light):**
+> https://mode777.github.io/lightmapper-web/
 
 ## Why this exists
 
@@ -41,7 +44,7 @@ project extracts it instead. The full feasibility analysis lives in
 | `packages/gbuffer` | Renders albedo/emission-on-UV2 from simple materials (replaces Godot's `bake_render_uv2`) |
 | `packages/io`, `packages/adapters` | Future: glTF/PNG/EXR I/O, three.js adapters (M6) |
 | `tools/wgsl-check` | naga-based WGSL validator used in CI (no GPU needed) |
-| `tools/verify-demo-remote.py` | Analytic end-to-end check of the demo on a software-WebGPU browser (on demand) |
+| `tools/verify-demo-remote.py`, `tools/selfcheck/` | Analytic end-to-end check of the demo on a software-WebGPU browser (on demand): G-buffer vs. fixture geometry, direct light vs. closed-form expectations |
 | `demos/cornell` | The browser demo (deployed to GitHub Pages) |
 | `docs` | Architecture, design, decisions, risks, roadmap, porting playbook, research report |
 
@@ -73,7 +76,9 @@ npm run dev -w demos/cornell   # demo dev server
 
 CI (GitHub Actions):
 
-- **ci.yml** — typecheck, unit tests, demo build, naga WGSL validation on every push/PR
+- **ci.yml** — typecheck, unit tests (including the driver against a recording
+  fake GPU device and the verification tooling), demo build, naga WGSL validation
+  on every push/PR
 - **deploy-demo.yml** — builds and deploys the demo to GitHub Pages on every push to `main`
 
 Verification philosophy: **no extensive e2e test suites.** Correctness is

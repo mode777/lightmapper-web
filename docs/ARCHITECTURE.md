@@ -1,6 +1,6 @@
 # Architecture
 
-*Last updated: 2026-11-27 (M2 verified on software WebGPU). Keep this document current with reality.*
+*Last updated: 2026-12-05 (M3 verified on software WebGPU). Keep this document current with reality.*
 
 ## 1. Mission & non-goals
 
@@ -63,7 +63,7 @@ Godot 4.5's RD lightmapper for the features that matter on the web.
 | Package | Responsibility | Milestone |
 |---|---|---|
 | `@lightmapper/core` | Scene model, atlas packing, acceleration structure, struct packing, bake driver, GPU resource management | M1–M5 |
-| `@lightmapper/shaders` | WGSL kernels + shared struct declarations; consumed as source strings | M2 ✅ (dilate, raster, unocclude, common/trace includes) → M5 |
+| `@lightmapper/shaders` | WGSL kernels + shared struct declarations; consumed as source strings | M2 ✅ (dilate, raster, unocclude, common/trace includes) → M3 ✅ (primary; params + direct-light includes) → M5 |
 | `@lightmapper/unwrap` | watlas wrapper with Godot's chart/pack presets | M1 |
 | `@lightmapper/gbuffer` | Rasterizes albedo/emission-on-UV2 from glTF-ish materials (replaces Godot's `bake_render_uv2`) | M2 ✅ (minimal CPU rasterizer) |
 | `@lightmapper/io` | glTF input, rgbah/PNG/EXR output, Float16 helpers | M6 (input earlier if needed) |
@@ -82,7 +82,7 @@ Stage-by-stage mapping from Godot's `lightmapper_rd.cpp` to this repo:
 | 2 | acceleration structure | `core/src/accel/*` (worker) | — | byte-exact buffers; cluster indices+AABBs merged into **one** buffer (ADR-0005); worker host ✅ (M2) |
 | 3 | G-buffer raster (UV2 space) | `core/src/driver/stages/gbuffer.ts` + `lm_raster.wgsl` | render | ✅ M2 — **split into two passes** (48 B/sample > WebGPU 32 B cap, ADR-0004); wireframe pass replaced by edge-expansion (ADR-0007) |
 | 4 | un-occlude | `lm_unocclude.wgsl` | compute 8×8 | ✅ M2 — **ping-pong** (sampled sources → write-only destinations): read-write rgba32f storage textures are not portable (Dawn rejects them) |
-| 5 | direct light | `lm_primary.wgsl` | compute 8×8 | Halton AA, Vogel soft shadows, transparency via albedo alpha, optional SH/`shadowmask` variants via `PORT:` defines |
+| 5 | direct light | `lm_primary.wgsl` + `lm_direct_light_inc.wgsl` | compute 8×8 | ✅ M3 — Halton texel AA, Vogel-disk soft shadows, transparency via albedo alpha; SH/`shadowmask` variants as override constants (ADR-0015); one submit per ≤ region-size² block with `await onSubmittedWorkDone()` (ADR-0009); `dest_light` → `lightSource`, `accum_light` → `lightmap` (DESIGN §6); reproduces upstream's defects (playbook §9.1–9.3, ADR-0016); verified analytically against closed-form expectations (9 micro-scenes + fixture regions, 0 mismatches) |
 | 6 | indirect light | `lm_secondary.wgsl` | compute 8×8 | ray-chunked accumulation; env panorama sampled as **rgba16f** (ADR-0006) |
 | 7 | light probes | `lm_light_probes.wgsl` | compute 64×1 | SH L2 accumulation across dispatches |
 | 8 | pack L1 | `lm_pack_l1.wgsl` | compute 8×8 | SH mode only |
@@ -110,6 +110,18 @@ Stage-by-stage mapping from Godot's `lightmapper_rd.cpp` to this repo:
 - **Memory.** Targets are destroyed as soon as their last consumer completes
   (improvement over Godot, which frees everything at the end). ~70–100 bytes
   per atlas texel × slice; see RISKS.md R3 for the budget table.
+- **Shared per-bake GPU state.** `createGpuBake` uploads what every kernel
+  reads — albedo/emission atlases, vertex/triangle/index/light/cluster
+  buffers, the grid, `BakeParameters`, the base bind group and the Params
+  ring — once; stages receive it, add their own targets and return what the
+  next stage needs (ADR-0017). A registry tracks every resource of the
+  bake; the orchestrator frees them all on success (`destroy()`), failure
+  or cancellation.
+- **Pre-flight refusal.** WebGPU rejects zero-sized storage bindings, so a
+  bake whose acceleration structure is empty is refused before any GPU
+  allocation, with an explanation. That state is real: a lone flat mesh can
+  vanish from the acceleration grid by float32 rounding — upstream behavior
+  that Godot silently bakes on from (ADR-0016, playbook §9.5).
 
 ## 6. Error handling & cancellation
 
@@ -117,6 +129,12 @@ Stage-by-stage mapping from Godot's `lightmapper_rd.cpp` to this repo:
   `false` cancels at the next region boundary (mirrors Godot's `BakeStepFunc`).
 - GPU device loss surfaces as a `BakeError.deviceLost` result after the in-flight
   region completes; partial results are not returned.
+- WebGPU validation errors never throw by themselves — an invalid pipeline or
+  bind group is a silent no-op — so every unit (shared setup, each stage) runs
+  inside one validation error scope and rejects on its first error with a
+  `GpuValidationError` that names the unit. The scope is popped exactly once,
+  on success, failure and cancellation alike (`withGpuValidation`, pinned by
+  tests against a recording fake device).
 - A failed or cancelled stage frees every GPU resource it created — also on a
   caller-owned device, where nothing else would — and leaves the device's
   error-scope stack balanced. Cancellation at any step resolves to
@@ -132,9 +150,20 @@ Stage-by-stage mapping from Godot's `lightmapper_rd.cpp` to this repo:
   every push to `main`; humans verify visually.
 - **Analytic, on demand (software WebGPU):** `tools/verify-demo-remote.py`
   runs the demo on the verification box's headless Chrome (SwiftShader) and
-  checks the baked G-buffer against the fixture geometry — positions,
-  edge ring, un-occlusion mask. Catches silent driver/kernel regressions
-  (WebGPU validation errors never throw); says nothing about lighting parity.
+  checks the bake against closed-form expectations.
+  `--stage m2` (default): the G-buffer vs. the fixture geometry — positions,
+  edge ring, un-occlusion mask (which exercises `trace_ray`).
+  `--stage m3`: the direct lightmap vs. the lighting math
+  (`tools/selfcheck/m3-direct-light.js`: three fixture regions and nine
+  micro-scenes, one per code path of `trace_direct_light`, including a
+  Monte-Carlo reference for the soft-shadow penumbra; it also fails on any
+  uncaptured GPU error). Both catch silent driver/kernel regressions
+  (WebGPU validation errors never throw). A passing run says the kernels
+  equal the *math* on software WebGPU — not parity with a real GPU or with
+  native Godot, which is what the goldens below are for. The verdict logic
+  is unit-tested (`tools/selfcheck/test_verdict.py`), the M3 harness is
+  executed against a stub bake in the unit tests, and the driver's dispatch
+  loops are tested against a recording fake device.
 - **Golden (optional, on-GPU machines):** stage dumps compared against native
   Godot `DEBUG_TEXTURES` output — methodology in `PORTING_PLAYBOOK.md §7`.
 - The SSH build/verification server available to maintainers has **no usable

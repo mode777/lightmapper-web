@@ -1,10 +1,31 @@
 # Design
 
-*Last updated: 2026-11-27 (M2). This document is the **authoritative**
+*Last updated: 2026-12-05 (M3). This document is the **authoritative**
 specification for the public API, data contracts and WGSL binding map.
 Implementation files (TS + WGSL) must stay in lock-step with it.*
 
 ## 1. Public API sketch (M1 target; refinements welcome via ADR)
+
+> **Realized so far (ADR-0017):** `bakeGBuffer(scene, options)` (M2) and
+> `bakeDirectLight(scene, options)` (M3) — one public entry point per
+> milestone over one internal pipeline; the `bake()` below is the target
+> once the stage graph is complete. Both take the options that apply from
+> the sketch (`bias`, `atlasMaxSize`, `supersampling`, `denoise`,
+> `exposureNormalization`, `onProgress`, `device`) and resolve to
+> `{ ok: false, error }` or `{ ok: true, …readbacks, destroy() }`:
+>
+> ```ts
+> bakeGBuffer(scene, opts)       // → position / unocclude / normal atlases (M2)
+> bakeDirectLight(scene, opts)  // + `quality` ('low'|'medium'|'high'|'ultra'), `regionSize`
+>   // → lightmap: Uint16Array[] (rgbah)  — light_accum_tex, the direct lightmap
+>   // → lightSource: Uint16Array[]        — light_source_tex, what bounces read (§6)
+>   // → rayCount                           — the clamped ray count the pass ran with
+> ```
+
+> **A lone flat mesh is refused** (ADR-0016, playbook §9.5): a scene whose
+> geometry lies in a single plane can produce an acceleration grid without
+> any triangle — Godot's own float32 fragility — and the bake rejects with
+> an explanation instead of tracing nothing.
 
 ```ts
 import { Lightmapper, BakeScene } from '@lightmapper/core';
@@ -100,8 +121,13 @@ Semantics notes:
 | ultra | 2048 | 2048 |
 
 Fixed performance knobs (Godot defaults): `maxRaysPerPass = 4`,
-`maxRaysPerProbePass = 64`, `maxTransparencyRays = 8`, `regionSize = 512`,
-`gridSize = 128`, `clusterSize = 16`.
+`maxRaysPerProbePass = 64`, `maxTransparencyRays = 8`, `regionSize = 512`
+(rounded up to a power of two), `gridSize = 128`, `clusterSize = 16`.
+
+The direct-light pass clamps its ray count to 16–8192 like Godot
+(`CLAMP(ray_count, 16u, 8192u)`); only the presets are offered, because
+below 32 rays Godot's soft-shadow code divides 0 by 0 for lights with
+`size > 0` (playbook §9.2).
 
 ## 3. WGSL module conventions
 
@@ -110,24 +136,35 @@ Fixed performance knobs (Godot defaults): `maxRaysPerPass = 4`,
   example), `lm_denoise.wgsl`, `lm_pack_l1.wgsl`, `lm_raster.wgsl`,
   `lm_blendseams_lines.wgsl`, `lm_blendseams_triangles.wgsl`.
 - Shared declarations are **include snippets**: `lm_common_inc.wgsl` (the
-  port of `lm_common_inc.glsl` — base set + structs) and `lm_trace_inc.wgsl`
-  (the `trace_ray` traversal core). Kernels reference them with
+  port of `lm_common_inc.glsl` — base set + structs), `lm_trace_inc.wgsl`
+  (the `trace_ray` traversal core and its hit queries), `lm_params_inc.wgsl`
+  (the compute `Params` push constant, group 2) and
+  `lm_direct_light_inc.wgsl` (the direct-light section shared by the
+  primary, bounce and probe kernels: PCG hash RNG, omni attenuation,
+  Halton/Vogel disks, `trace_direct_light`). An include must stay valid on
+  its own (`tools/wgsl-check` validates every `.wgsl`), so a snippet that
+  reads `params` includes `lm_params_inc.wgsl` itself. Kernels reference them with
   `#include "name.wgsl"`, resolved before compilation by
   `@lightmapper/shaders` (`resolveIncludes`) and `tools/wgsl-check` —
   same-directory includes, **include-once** (Godot preprocessor semantics).
   PORT: WGSL has no preprocessor; keep the TS and Rust resolvers in
   lock-step.
 - Variants that Godot expresses as `#define` (`USE_SH_LIGHTMAPS`,
-  `USE_SHADOWMASK`, `USE_LIGHT_TEXTURE_FOR_BOUNCES`, split-pass defines) are
-  resolved by the build/driver via string-substitution on a `// DEFS:` marker
-  block — same trick Godot's `#[versions]` uses. The substitution must happen
-  before `createShaderModule`; `tools/wgsl-check` validates the un-substituted
-  file (keep the marker block valid WGSL — use `if (false && OVERRIDES)`-free
-  patterns; see playbook §4.3). *Realized alternatives so far:* the raster
-  split passes (ADR-0004) are **two fragment entry points** in one module —
-  WGSL cannot make output structs conditional on constant overrides — and
-  the merged cluster buffer's AABB offset (ADR-0005) is a pipeline
-  **override constant** (`cluster_aabb_offset_u32`).
+  `USE_SHADOWMASK`, `USE_LIGHT_TEXTURE_FOR_BOUNCES`) are **pipeline
+  override constants** (ADR-0015):
+  `override USE_SH_LIGHTMAPS: u32 = 0u;` … `if (USE_SH_LIGHTMAPS != 0u) { … }`,
+  selected by the driver with `createComputePipeline({ compute: { constants } })`.
+  The file as written is the whole kernel and validates under naga with
+  every variant off. An override does not remove a binding from a pipeline's
+  interface: a variant that adds a resource keeps that binding in every
+  layout (the driver binds a 1×1×1 stand-in while it is off). Godot's
+  `#define` *values* (`CLUSTER_SIZE`) stay `const`s. *(Earlier
+  realizations: the raster split passes (ADR-0004) are two fragment entry
+  points in one module, and the merged cluster buffer's AABB offset
+  (ADR-0005) is also an override constant, `cluster_aabb_offset_u32`.)*
+- Kernels declare only the upstream bindings they read. WebGPU requires
+  *statically used* bindings only, where GLSL sets must be complete;
+  omissions are recorded in the kernel header and in the §5 table.
 - Reserved words: WGSL reserves `type`, `size`, `range`, `filter`, `from`,
   `pad`, … — suffix with `_` (`type_`, `size_`, `range_`) and keep the GLSL
   name in comments.
@@ -258,6 +295,7 @@ Realized so far:
 | `lm_raster` | *(none — groups 0 + 2 only; the driver binds an empty placeholder at index 1)* |
 | `lm_unocclude` | 0 = `position_src` texture_2d_array (rgba32f, unfilterable-float), 1 = `unocclude_src` (same), 2 = `position_dst` storage rgba32f write, 3 = `unocclude_dst` storage rgba32f write — **PORT** ping-pong, upstream uses read_write images |
 | `lm_dilate` | 0 = dest storage rgba16f write, 1 = source texture array |
+| `lm_primary` | 0 = `dest_light` storage rgba16f write (driver: `light_source_tex`), **1 omitted** (upstream binds `light_dest_tex` here, "will be unused"), 2 = `source_position` texture (rgba32f, unfilterable-float), 3 = `source_normal` texture (rgba16f), 4 = `accum_light` storage rgba16f write (driver: `light_accum_tex`), 5 = `shadowmask` storage rgba8unorm write — **PORT** (ADR-0015): only used with `USE_SHADOWMASK`; the driver binds a 1×1×1 stand-in while the variant is off, 6 = area-light atlas (post-M6, not declared) |
 
 ### group 2 — per-dispatch `Params`
 
@@ -274,6 +312,13 @@ group at index 1.
 - Lightmaps: per-slice `Uint16Array` (rgba16float), plus `meshRects` (slice,
   offset, scale in atlas UV terms) — directly consumable as WebGPU textures or
   convertible by `@lightmapper/io` to PNG (tonemapped) / EXR (HDR).
+- Direct light (M3, `bakeDirectLight`): `lightmap` is Godot's
+  `light_accum_tex` after the primary pass (the static lights' direct
+  contribution, `exposure_normalization` applied — what later passes
+  accumulate into); `lightSource` is `light_source_tex` (every light × its
+  `indirect_energy`, the bounce and probe passes' input — upstream's
+  `2_light_primary_*.exr` dump). Alpha is 1 where the kernel stored a texel
+  and 0 where the atlas is empty.
 - Probes: positions + 9×3 SH coefficients per probe (Godot scales by
   `4 / ray_count` on the final chunk — preserve).
 - Shadowmasks (optional): r8 per slice.

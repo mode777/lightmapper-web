@@ -1,13 +1,13 @@
 # Risk register
 
-*Last updated: 2026-11-21 (M0). Review at every milestone boundary.
+*Last updated: 2026-12-05 (M3). Review at every milestone boundary.
 IDs are stable; never renumber.*
 
 ## Summary
 
 | ID | Risk | L | I | Mitigation | Status |
 |----|------|---|---|------------|--------|
-| R1 | Shader translation drift (esp. JNLM denoiser, seam blending) | M | H | naga validation gate; faithful-port rule with `GODOT-QUIRK` markers; golden-image comparison vs native Godot dumps (playbook §7) | Open |
+| R1 | Shader translation drift (esp. JNLM denoiser, seam blending) | M | H | naga validation gate; faithful-port rule with `GODOT-QUIRK` markers; analytic self-checks on software WebGPU (`verify-demo-remote.py --stage m2`/`m3`: the G-buffer against the fixture geometry, the direct light against closed-form expectations); golden-image comparison vs native Godot dumps (playbook §7) | Open — M2 and M3 stages verified analytically |
 | R2 | Edge-texel artifacts from missing wireframe pass | M | M | Edge-expansion emulation (ADR-0007); validated analytically in M2 on the fixture: the ring the fill pass misses is covered (0 missed, 0 bleed). Two open deltas vs upstream's 1-px wire — shape-dependent ring width (down to ~0.17 texel on thin triangles) and ring positions off by up to ~1 texel along the surface (ADR-0007 note). Decide on native goldens | Open |
 | R3 | Mobile/tile-GPU memory pressure (~70–100 B per atlas texel × slice) | H* | M | Default atlas caps (1024–2048), explicit `destroy()` of stage targets (better than Godot), quality presets, docs. *High only if mobile is targeted | Open |
 | R4 | `read_write` storage-texture gaps on some drivers | **realized** | M | Dawn rejects read-write rgba32f storage ("does not support storage texture access ReadWrite"). Unocclude uses the ping-pong (sampled source + write-only destination) since M2; do the same for bounce accumulation (M4) — only rgba16f read-write may exist, and it is not worth relying on | Mitigated |
@@ -18,10 +18,13 @@ IDs are stable; never renumber.*
 | R9 | Upstream drift (area lights landed in master/4.6; 4.7 will evolve) | C | L | Port from 4.5-stable semantics; area lights are an optional add-on; provenance headers make diffs against upstream mechanical | Accepted |
 | R10 | Safari/iOS WebGPU quirks (limits, storage textures, fp16 filtering) | M | M | Capability probe in demo; feature-detect `read_write` storage textures & `float32-filterable`; document per-browser matrix in demo | Open |
 | R11 | Scope creep toward a full path tracer / renderer | M | M | Non-goals in ARCHITECTURE §1; roadmap gates features by milestone; ADR required for anything smelling like a renderer | Open |
-| R12 | Maintainer SSH verification box has no usable GPU | C | L | Treat as build box, plus its software WebGPU (SwiftShader in headless Chrome) for the analytic check `tools/verify-demo-remote.py`; GPU-class verification via Pages (humans) or contributor machines; CI stays GPU-free by design | Accepted |
+| R12 | Maintainer SSH verification box has no usable GPU | C | L | Treat as build box, plus its software WebGPU (SwiftShader in headless Chrome) for the analytic check `tools/verify-demo-remote.py`; GPU-class verification via Pages (humans) or contributor machines; CI stays GPU-free by design. The box is shared with other projects: its disk filled up once (SFTP then lands empty uploads), so the check refuses below 8 MiB free and warns below 512 MiB | Accepted |
 | R13 | Loss of bit-exact hash/struct parity during refactors | M | H | Reference-vector unit tests (hash), offset-pinning tests (structs); CI-enforced; rule in AGENTS.md | Mitigated by tests |
 | R14 | watlas maintenance stall | L | M | watlas is a thin wrapper over unpatched upstream xatlas; building our own emscripten wrapper is a documented 1–2 day fallback (ADR-0002) | Open |
 | R15 | Float64 leakage in JS math (hashing, bias, grid math) | M | H | f32 discipline rule (AGENTS.md), `Float32Array` storage, `Math.fround` in hot paths, review checklist item | Open |
+| R16 | A scene made of a single flat mesh bakes to an empty acceleration grid (upstream float32 fragility; Godot silently bakes without ray hits) | L | M | Refused before any GPU allocation with an explanation (`createGpuBake`); outcome pinned by `lone-flat-mesh.test.ts`; a fix (bounds epsilon or tolerance in the plot's overlap test) needs an ADR (playbook §9.5, ADR-0016) | Mitigated (loud failure) |
+| R17 | Upstream defects reproduced on purpose look like port bugs (no direct shadows on ceilings, half-traced soft shadows, NaN below 32 rays, silhouette leaks) | C | M | Catalogued with evidence in playbook §9; each pinned by the analytic self-check or a unit test so a change is deliberate (ADR-0016); the demo page states the ceiling behavior; golden comparisons must expect them | Accepted |
+| R18 | Silent GPU errors outside the driver's validation scopes (out-of-memory, internal) leave wrong lightmaps behind a passing-looking check | L | M | The M3 self-check listens to the device's `uncapturederror` during the micro-scene bakes and fails on any; the verdict logic is unit-tested | Mitigated |
 
 ## Notes on likelihood (L) / impact (I)
 

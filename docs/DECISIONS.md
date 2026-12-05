@@ -225,3 +225,95 @@ new ADR that references the old one — never edit history.
   cost of a documented surprise for web-native mesh data (DESIGN §1).
   The verification fixture follows the contract, so the analytic checks in
   `tools/verify-demo-remote.py` would catch a regression in either side.
+
+## ADR-0015: Godot's `#define` shader variants become pipeline override constants
+
+- **Status:** Accepted (2026-12-05)
+- **Context:** Godot compiles `lm_compute.glsl` from one source with
+  `#define`s — the version (`MODE_*`), options (`USE_SH_LIGHTMAPS`,
+  `USE_SHADOWMASK`, `USE_LIGHT_TEXTURE_FOR_BOUNCES`) and values
+  (`CLUSTER_SIZE`). WGSL has no preprocessor. DESIGN §3 and the playbook
+  sketched driver-side string substitution on a `// DEFS:` marker block
+  (never implemented); the raster split (ADR-0004) used two entry points,
+  which does not scale to `#ifdef` blocks *inside* a kernel.
+- **Decision:** A variant is a module-scope **pipeline override constant**:
+  ```wgsl
+  override USE_SH_LIGHTMAPS: u32 = 0u;        // GLSL: #ifdef USE_SH_LIGHTMAPS
+  …
+  if (USE_SH_LIGHTMAPS != 0u) { … }           // the #ifdef block, in source order
+  ```
+  selected by the driver with
+  `createComputePipeline({ compute: { constants: { USE_SH_LIGHTMAPS: 1 } } })`.
+  Rules: the type is numeric (WebGPU's `constants` are numbers, not
+  booleans); an override never removes a binding from a pipeline's
+  interface, so a variant that adds a resource keeps that binding in every
+  layout and the driver binds a 1×1×1 stand-in while the variant is off;
+  Godot's `#define` *values* stay `const`s. A kernel declares only the
+  upstream bindings it actually reads (WebGPU requires statically used
+  bindings only); omissions are recorded in the kernel header and in the
+  DESIGN §5 table.
+- **Consequences:** naga validates every variant in CI from the one file
+  as written; there is no second resolver to keep in lock-step.
+  First use: `lm_primary.wgsl` (`USE_SH_LIGHTMAPS`, `USE_SHADOWMASK`); M4
+  adds `USE_LIGHT_TEXTURE_FOR_BOUNCES`. `lm_primary` omits upstream's
+  binding 1 (`source_light`, commented "will be unused" in `bake()`), so no
+  `light_dest_tex` is allocated for the primary pass. The
+  string-substitution sketch is retired (playbook §4.3 rewritten).
+
+## ADR-0016: Upstream defects are reproduced, not fixed — and pinned
+
+- **Status:** Accepted (2026-12-05)
+- **Context:** Porting the direct-light kernel and running it on small
+  scenes showed that several odd behaviors are outright bugs in upstream at
+  the pinned commit, not design: (9.1) surfaces facing straight down get no
+  direct shadows — `trace_direct_light` picks its anti-aliasing helper from
+  the *signed* `normal.y`, so a ceiling's frame is NaN and every shadow ray
+  misses; (9.2) the soft-shadow early inference always fires after half the
+  rays, and divides 0 by 0 below 32 rays; (9.3) shadow rays read the
+  occluder's albedo bilinearly, so a chart-edge gutter makes silhouettes
+  leak; (9.5) a lone flat mesh can vanish from the acceleration grid by
+  float32 rounding on the plot's split planes. AGENTS.md rule 1 says port
+  the behavior, quirks included. They are visible: the demo's ceiling shows
+  no shadow of its lamp panel.
+- **Decision:** Reproduce all of them. Mark each at the code
+  (`// GODOT-QUIRK`), describe it with evidence in playbook §9, and **pin**
+  each with a test — the analytic self-check's micro-scenes for 9.1–9.3
+  (`tools/selfcheck/m3-direct-light.js`), `lone-flat-mesh.test.ts` for 9.5 —
+  so that a change is deliberate and visible in a diff. Where WebGPU cannot
+  follow upstream's *silent* continuation (9.5: Godot uploads an empty
+  index buffer and bakes without a single ray hit; WebGPU rejects the
+  binding), the driver refuses before any GPU allocation, with an error that
+  names the cause and the remedy. The demo page states 9.1 next to its
+  output. Godot's 16–8192 ray clamp is kept; the demo offers the presets
+  only (≥ 32 rays).
+- **Consequences:** Output stays faithful and golden-comparable, at the
+  price of showing upstream's bugs on the Pages demo. Fixing one requires a
+  new ADR that supersedes this one *for that item* and updates its pin.
+  They are candidates for upstream PRs; when a later reference commit
+  includes an upstream fix (ADR-0013), the pin changes with the commit bump.
+
+## ADR-0017: One orchestrator, one public entry point per milestone
+
+- **Status:** Accepted (2026-12-05)
+- **Context:** DESIGN §1 sketches a single `Lightmapper.bake(scene, options)`
+  returning lightmaps and probes. M2 shipped `bakeGBuffer(scene, options)`
+  (the G-buffer atlases); M3's direct-light pass needs that stage as a
+  prerequisite and returns different outputs (`lightmap`, `lightSource`);
+  M4/M5 add further stages. Alternatives: a stage flag on one function, or
+  a class with one method per stage.
+- **Decision:** One internal pipeline — CPU steps (atlas, acceleration
+  structure, parameters) → `createGpuBake` (the per-bake GPU state every
+  kernel shares) → stages (`runGBufferStage`, `runDirectLightStage`) — and
+  one public entry point per milestone: `bakeGBuffer` (M2) and
+  `bakeDirectLight` (M3). Both share options, progress and cancellation,
+  and the failure contract (a failed or cancelled bake frees every resource
+  it created and destroys a device it created; typed failures never
+  reject), and are tested together. The `bake()` of DESIGN §1 becomes a
+  thin wrapper once the stage graph is complete (M5).
+- **Consequences:** No stage flags; later milestones add stages without
+  touching earlier entry points; the two functions remain useful as
+  diagnostics after `bake()` exists. Pure planning arithmetic (region
+  tiling, ray-count clamp, progress fractions) lives in exported functions
+  next to its stage and the GPU loop only consumes that plan, which is what
+  makes the driver unit-testable against a recording fake device
+  (`test/m3-driver.test.ts`).

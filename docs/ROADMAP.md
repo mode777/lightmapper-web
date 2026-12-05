@@ -12,7 +12,9 @@ Each milestone ends with something a human can see or a test can prove.*
   a human on GitHub Pages after merge (deploy is automatic from `main`).
 - **Analytic (on demand):** `tools/verify-demo-remote.py` runs the demo on
   the verification box's headless Chrome with *software* WebGPU (SwiftShader)
-  and checks the baked atlases against the fixture geometry. Not a CI gate,
+  and checks the baked atlases against closed-form expectations
+  (`--stage m2`: G-buffer vs. fixture geometry; `--stage m3`: direct light
+  vs. the lighting math, nine micro-scenes). Not a CI gate,
   but run it before asking for visual verification — WebGPU validation
   errors never throw, so a broken stage otherwise looks like an empty bake.
 - **Golden (on-demand):** byte/image comparison against native Godot dumps on
@@ -111,22 +113,54 @@ Everything here is unit-testable without a GPU.
   recommended when a GPU machine is available (playbook §7) — it is also
   what decides the open edge-expansion deltas noted in ADR-0007.
 
-## M3 — Direct light — est. 2–4 weeks
+## M3 — Direct light ✅ (done 2026-12-05)
 
-- [ ] `lm_primary.wgsl` port: `trace_ray` DDA + cluster/triangle bit-trick
+- [x] `lm_primary.wgsl` port: `trace_ray` DDA + cluster/triangle bit-trick
       traversal (`firstTrailingBit`), `ray_hits_triangle` with bias rules
-      (front-face `distance − bias` quirk), cull-mode handling
-- [ ] `trace_direct_light` port: directional/omni/spot attenuation, spot rim,
+      (front-face `distance − bias` quirk), cull-mode handling — the
+      traversal core was already ported and verified in M2
+      (`lm_trace_inc.wgsl`); M3 added the shadow ray's hit query
+      (`trace_ray_closest_hit_triangle_albedo_alpha`)
+- [x] `trace_direct_light` port: directional/omni/spot attenuation, spot rim,
       Halton-disk AA over texel, Vogel-disk soft shadows incl. the
       early-inference optimization, transparency continuation
-      (`transparency_rays`), shadow tracing
-- [ ] Region-chunked dispatch loop + `onSubmittedWorkDone` awaits (ADR-0009),
-      progress callbacks
-- [ ] Demo upgrade: bake direct-only lightmap of the fixture scene, render
-      result in-page (2D view of the atlas slices)
-- **Exit criteria:** Pages demo produces a plausible direct-light lightmap
-  (shadows, penumbrae visible); denoise off; golden `2_light_primary_*.exr`
-  comparison recommended.
+      (`transparency_rays`), shadow tracing — in `lm_direct_light_inc.wgsl`,
+      shared with the M4 bounce/probe kernels
+- [x] Region-chunked dispatch loop + `onSubmittedWorkDone` awaits (ADR-0009),
+      progress callbacks, cooperative cancel between regions
+- [x] Demo upgrade: bake direct-only lightmap of the fixture scene, render
+      result in-page (2D view of the atlas slices, live exposure)
+- Notes: the kernel's `USE_SH_LIGHTMAPS` / `USE_SHADOWMASK` variants are
+      compiled in as pipeline override constants (ADR-0015) — off for now,
+      wired by M4/M5. One orchestrator, one entry point per milestone
+      (`bakeDirectLight`, ADR-0017); the shared per-bake GPU state lives in
+      `driver/gpu-bake.ts`. Upstream's binding 1 ("will be unused") is not
+      declared, so no `light_dest_tex` exists in the primary pass.
+- **Verified** on software WebGPU with `tools/verify-demo-remote.py --stage
+  m3`: the fixture's ceiling (58,081 texels) and front wall (44,929) equal
+  the omni attenuation law to f16 precision, the short box's umbra is
+  exactly 0, and no NaN/Inf/negative texel exists in 397,780 lit ones; nine
+  micro-scenes match closed-form expectations with 0 mismatches (directional
+  light, hard shadow, spot cone + rim, range cut-off, transparency chain,
+  light masks/exposure, the up/down-facing shadow asymmetry, and a
+  Vogel-disk penumbra that is unbiased against a Monte-Carlo reference).
+  A micro-scene's whole readback was bit-identical across repeated bakes
+  in a page and across page loads (determinism probe).
+- Porting findings worth knowing (all in playbook §9, kept on purpose —
+  ADR-0016): Godot's lightmapper casts **no direct shadows on surfaces
+  facing straight down** (ceilings), traces only half of its soft-shadow
+  rays and yields NaN below 32 rays, leaks light along occluder silhouettes
+  through the bilinear albedo lookup, and can drop a lone flat mesh from its
+  acceleration grid entirely. The last one no longer surfaces as a cryptic
+  GPU error: the bake refuses with an explanation.
+- Also fixed on the way: the M2 stage's validation scope was popped twice on
+  the failure path (it could consume a caller's scope on a caller-owned
+  device) — `withGpuValidation` pops exactly once, pinned by tests.
+- **Exit criteria:** analytic checks pass; humans verify the direct-light
+  atlas on the Pages deployment after merge (shadows of the two boxes on
+  floor and walls, soft penumbrae; the ceiling is unshadowed *by design*
+  here — §9.1); golden `2_light_primary_*.exr` comparison recommended when a
+  GPU machine is available (playbook §7) — compare against our `lightSource`.
 
 ## M4 — Indirect light + probes — est. 2–4 weeks
 
