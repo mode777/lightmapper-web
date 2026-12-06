@@ -6,8 +6,11 @@
  * "Run M3 stage" continues with the primary kernel and shows the direct
  * lightmap (docs/ROADMAP.md): per texel, every light with Halton texel
  * anti-aliasing, Vogel-disk soft shadows and transparency, dispatched in
- * region chunks with progress + cancel. Indirect light, denoising and seam
- * blending follow in M4/M5; the full Cornell bake lands in M6.
+ * region chunks with progress + cancel.
+ * "Run M4 stage" continues with the secondary kernel (path-traced bounces,
+ * region × ray chunks) and the light-probe kernel, and shows the indirect
+ * light on its own, the baked lightmap and the probes as a top-down map.
+ * Denoising and seam blending follow in M5; the full Cornell bake lands in M6.
  */
 
 import {
@@ -15,8 +18,10 @@ import {
   QUALITY_RAY_COUNT,
   bakeDirectLight,
   bakeGBuffer,
+  bakeIndirectLight,
   drawRgba8ToCanvas,
   f16ToF32,
+  indirectLightToPreview,
   lightStats,
   lightToPreview,
   normalToPreview,
@@ -24,16 +29,20 @@ import {
   unoccludeToPreview,
   type BakeDirectLightOptions,
   type BakeDirectLightResult,
+  type BakeGBufferOptions,
   type BakeGBufferResult,
+  type BakeIndirectLightOptions,
+  type BakeIndirectLightResult,
   type BakeQuality,
 } from '@lightmapper/core';
 import { fixtureScene } from './fixture.js';
+import { PROBE_DIRECTIONS, drawProbeLayer, groupProbesByY, probeAt, probeRadiance, type ProbeDirectionKey } from './probes.js';
 
 let webgpuDevice: GPUDevice | null = null;
 
 /**
  * Debug hook for tools/verify-demo-remote.py (analytic self-checks on
- * software WebGPU). Harmless otherwise: the bake it exposes runs on the
+ * software WebGPU). Harmless otherwise: the bakes it exposes run on the
  * probe's device.
  */
 (window as unknown as { __lightmapperDebug: unknown }).__lightmapperDebug = {
@@ -43,6 +52,10 @@ let webgpuDevice: GPUDevice | null = null;
   getDevice: () => webgpuDevice,
   bakeDirectLight: (scene: BakeScene, options: Omit<BakeDirectLightOptions, 'device'> = {}) =>
     bakeDirectLight(scene, { device: webgpuDevice ?? undefined, ...options }),
+  bakeIndirectLight: (scene: BakeScene, options: Omit<BakeIndirectLightOptions, 'device'> = {}) =>
+    bakeIndirectLight(scene, { device: webgpuDevice ?? undefined, ...options }),
+  bakeGBuffer: (scene: BakeScene, options: Omit<BakeGBufferOptions, 'device'> = {}) =>
+    bakeGBuffer(scene, { device: webgpuDevice ?? undefined, ...options }),
 };
 
 const ERROR_MESSAGES: Record<string, string> = {
@@ -120,11 +133,12 @@ async function runProbe(): Promise<void> {
     return;
   }
   webgpuDevice = device;
-  for (const id of ['run-m2', 'run-m3']) {
+  for (const id of ['run-m2', 'run-m3', 'run-m4']) {
     document.getElementById(id)?.removeAttribute('disabled');
   }
   setText('m2-status', 'Ready — click Run M2 stage.');
   setText('m3-status', 'Ready — click Run M3 stage.');
+  setText('m4-status', 'Ready — click Run M4 stage.');
 
   const info = adapter.info;
   const limits = device.limits;
@@ -209,7 +223,7 @@ interface StageUi {
   cancelButton?: HTMLButtonElement;
 }
 
-function stageUi(stage: 'm2' | 'm3'): StageUi | null {
+function stageUi(stage: 'm2' | 'm3' | 'm4'): StageUi | null {
   const output = document.getElementById(`${stage}-output`);
   const status = document.getElementById(`${stage}-status`);
   const button = document.getElementById(`run-${stage}`) as HTMLButtonElement | null;
@@ -305,8 +319,9 @@ type DirectLightSuccess = Extract<BakeDirectLightResult, { ok: true }>;
 /** The last successful bake's readbacks — they outlive `destroy()` and feed the live exposure slider. */
 let lastDirectLight: DirectLightSuccess | null = null;
 
-function m3Quality(): BakeQuality {
-  const select = document.getElementById('m3-quality') as HTMLSelectElement | null;
+/** The quality preset selected for a stage's `<select id="{stage}-quality">` (default medium). */
+function stageQuality(stage: 'm3' | 'm4'): BakeQuality {
+  const select = document.getElementById(`${stage}-quality`) as HTMLSelectElement | null;
   const value = select?.value ?? 'medium';
   return value in QUALITY_RAY_COUNT ? (value as BakeQuality) : 'medium';
 }
@@ -340,7 +355,7 @@ async function runM3Stage(): Promise<void> {
   lastDirectLight = null;
 
   const exposure = Number((document.getElementById('m3-exposure') as HTMLInputElement | null)?.value ?? 1);
-  const quality = m3Quality();
+  const quality = stageQuality('m3');
 
   const t0 = performance.now();
   try {
@@ -380,11 +395,179 @@ async function runM3Stage(): Promise<void> {
 }
 
 /* ------------------------------------------------------------------ */
+/* M4 stage runner                                                     */
+/* ------------------------------------------------------------------ */
+
+/** The success variant of the bake result (the readbacks). */
+type IndirectLightSuccess = Extract<BakeIndirectLightResult, { ok: true }>;
+/** The last successful bake's readbacks — they outlive `destroy()` and feed the live display controls. */
+let lastIndirectLight: IndirectLightSuccess | null = null;
+let cancelM4 = false;
+
+function selectValue<T extends string>(id: string, allowed: readonly T[], fallback: T): T {
+  const select = document.getElementById(id) as HTMLSelectElement | null;
+  const value = select?.value as T | undefined;
+  return value !== undefined && allowed.includes(value) ? value : fallback;
+}
+
+function m4Bounces(): number {
+  const input = document.getElementById('m4-bounces') as HTMLInputElement | null;
+  const value = Number(input?.value ?? 3);
+  return Number.isInteger(value) && value >= 0 && value <= 16 ? value : 3;
+}
+
+function m4Exposure(): number {
+  return Number((document.getElementById('m4-exposure') as HTMLInputElement | null)?.value ?? 1);
+}
+
+/** Draw every atlas slice of a bake at `exposure`: direct, indirect-only and total. */
+function renderM4Output(ui: StageUi, result: IndirectLightSuccess, exposure: number): void {
+  ui.output.textContent = '';
+  for (let slice = 0; slice < result.atlasSlices; slice++) {
+    const total = lightStats(result.lightmap[slice]);
+    const heading = document.createElement('h3');
+    heading.textContent =
+      `Atlas slice ${slice} — lit ${(total.lit * 100).toFixed(1)}% of the atlas, ` +
+      `mean ${total.mean.toFixed(2)}, max ${total.max.toFixed(2)} (HDR, direct + indirect), NaN texels ${total.nan}`;
+    heading.className = total.nan > 0 ? 'status-err' : '';
+    ui.output.append(heading);
+    const row = document.createElement('div');
+    row.className = 'slice-row';
+    addSliceView(row, `direct light only — 1 − e^(−x·${exposure.toFixed(1)})`, lightToPreview(result.directLight[slice], exposure));
+    addSliceView(row, `indirect light only (total − direct) — 1 − e^(−x·${exposure.toFixed(1)})`, indirectLightToPreview(result.lightmap[slice], result.directLight[slice], exposure));
+    addSliceView(row, `baked lightmap (direct + indirect) — 1 − e^(−x·${exposure.toFixed(1)})`, lightToPreview(result.lightmap[slice], exposure));
+    ui.output.append(row);
+  }
+}
+
+/** The probe overlay: one lattice level of probes, colored toward the selected direction. */
+function renderM4Probes(ui: StageUi, result: IndirectLightSuccess): void {
+  const probes = result.probes;
+  if (probes === null) {
+    const note = document.createElement('p');
+    note.className = 'hint';
+    note.textContent = 'The scene has no light probes.';
+    ui.output.append(note);
+    return;
+  }
+  const layers = groupProbesByY(probes.positions);
+  const layerSlider = document.getElementById('m4-probe-layer') as HTMLInputElement | null;
+  const layerOut = document.getElementById('m4-probe-layer-out');
+  if (layerSlider) {
+    // The probe count changes between bakes; keep the slider in range.
+    layerSlider.max = String(Math.max(0, layers.length - 1));
+    if (Number(layerSlider.value) > layers.length - 1) layerSlider.value = layerSlider.max;
+  }
+  const layerIndex = Math.min(Number(layerSlider?.value ?? 0), layers.length - 1);
+  const layer = layers[layerIndex]!;
+  if (layerOut) layerOut.textContent = `${layerIndex + 1}/${layers.length}`;
+  const dirKey = selectValue('m4-probe-dir', Object.keys(PROBE_DIRECTIONS) as ProbeDirectionKey[], 'up');
+  const dir = PROBE_DIRECTIONS[dirKey];
+  const exposure = m4Exposure();
+
+  const heading = document.createElement('h3');
+  heading.textContent =
+    `Light probes — ${probes.positions.length / 3} in total, level ${layerIndex + 1} of ${layers.length} ` +
+    `(y = ${layer.y.toFixed(2)}, ${layer.probes.length} probes). Color: light arriving from ${dirKey}.`;
+  ui.output.append(heading);
+
+  const canvas = document.createElement('canvas');
+  canvas.width = 440;
+  canvas.height = 520;
+  canvas.className = 'probe-map';
+  drawProbeLayer(canvas, probes, layer, dir, exposure);
+  const block = document.createElement('div');
+  block.className = 'probe-block';
+  const hover = document.createElement('p');
+  hover.className = 'probe-hover';
+  hover.textContent = 'Move the pointer over a probe to read its spherical-harmonic coefficients.';
+  canvas.addEventListener('mousemove', (event) => {
+    const probe = probeAt(canvas, probes, layer, event.clientX, event.clientY);
+    if (probe < 0) {
+      hover.textContent = 'Move the pointer over a probe to read its spherical-harmonic coefficients.';
+      return;
+    }
+    const p = probes.positions;
+    const l0 = Array.from(probes.sh9.subarray(probe * 27, probe * 27 + 3));
+    const r = probeRadiance(probes, probe, dir);
+    const f = (v: number) => v.toFixed(3);
+    hover.textContent =
+      `Probe ${probe} at (${f(p[probe * 3]!)}, ${f(p[probe * 3 + 1]!)}, ${f(p[probe * 3 + 2]!)}) — ` +
+      `L0 = (${l0.map(f).join(', ')}); radiance toward ${dirKey} of a white diffuse surface = (${r.map(f).join(', ')}).`;
+  });
+  canvas.addEventListener('mouseleave', () => {
+    hover.textContent = 'Move the pointer over a probe to read its spherical-harmonic coefficients.';
+  });
+  block.append(canvas, hover);
+  ui.output.append(block);
+}
+
+function renderM4(ui: StageUi): void {
+  const result = lastIndirectLight;
+  if (result === null) return;
+  renderM4Output(ui, result, m4Exposure());
+  renderM4Probes(ui, result);
+}
+
+async function runM4Stage(): Promise<void> {
+  const ui = stageUi('m4');
+  if (!ui) return;
+  ui.button.setAttribute('disabled', 'true');
+  ui.cancelButton?.removeAttribute('disabled');
+  ui.output.textContent = '';
+  ui.status.textContent = 'Baking indirect light and light probes…';
+  cancelM4 = false;
+  lastIndirectLight = null;
+
+  const exposure = m4Exposure();
+  const quality = stageQuality('m4');
+  const bounces = m4Bounces();
+
+  const t0 = performance.now();
+  try {
+    const result: BakeIndirectLightResult = await bakeIndirectLight(fixtureScene(), {
+      device: webgpuDevice ?? undefined,
+      atlasMaxSize: 1024,
+      bias: 0.01,
+      denoise: { strength: 1, range: 8 },
+      quality,
+      bounces,
+      onProgress: (fraction, message) => {
+        ui.status.textContent = `${message} (${Math.round(fraction * 100)}%)`;
+        return !cancelM4; // cooperative cancel at the next region / ray-chunk boundary
+      },
+    });
+
+    if (!result.ok) {
+      reportFailure(ui, result);
+      return;
+    }
+
+    const ms = Math.round(performance.now() - t0);
+    // Debug hook for tools/verify-demo-remote.py. Harmless otherwise.
+    (window as unknown as { __lightmapperLastIndirectLight: BakeIndirectLightResult }).__lightmapperLastIndirectLight = result;
+    result.destroy(); // readbacks stay valid; free the GPU side
+    const probeCount = result.probes === null ? 0 : result.probes.positions.length / 3;
+    ui.status.innerHTML =
+      `<span class="status-ok">Indirect light baked in ${ms} ms.</span> ` +
+      `Atlas ${result.atlasSize[0]}×${result.atlasSize[1]} × ${result.atlasSlices} slice(s), ` +
+      `${result.rayCount} rays per texel, ${bounces} bounce(s); ${probeCount} light probes × ${result.probeRayCount} rays.`;
+    lastIndirectLight = result;
+    renderM4(ui);
+  } catch (error) {
+    reportThrow(ui, error);
+  } finally {
+    ui.button.removeAttribute('disabled');
+    ui.cancelButton?.setAttribute('disabled', 'true');
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Wiring                                                              */
 /* ------------------------------------------------------------------ */
 
-function wireRunner(stage: 'm2' | 'm3'): void {
-  const run = stage === 'm2' ? runM2Stage : runM3Stage;
+function wireRunner(stage: 'm2' | 'm3' | 'm4'): void {
+  const run = stage === 'm2' ? runM2Stage : stage === 'm3' ? runM3Stage : runM4Stage;
   document.getElementById(`run-${stage}`)?.addEventListener('click', () => void run());
   if (stage === 'm3') {
     document.getElementById('cancel-m3')?.addEventListener('click', () => {
@@ -409,32 +592,74 @@ function wireRunner(stage: 'm2' | 'm3'): void {
       });
     });
   }
+  if (stage === 'm4') {
+    document.getElementById('cancel-m4')?.addEventListener('click', () => {
+      cancelM4 = true;
+      const status = document.getElementById('m4-status');
+      if (status) status.textContent = 'Cancelling at the next region or ray-chunk boundary…';
+    });
+    const bounces = document.getElementById('m4-bounces') as HTMLInputElement | null;
+    const bouncesOut = document.getElementById('m4-bounces-out');
+    bounces?.addEventListener('input', () => {
+      if (bouncesOut) bouncesOut.textContent = bounces.value;
+    });
+    // Exposure, probe level and probe direction are display settings: redraw
+    // the last bake's readbacks instead of baking again.
+    const redraw = (): void => renderM4Coalesced();
+    for (const id of ['m4-exposure', 'm4-probe-layer', 'm4-probe-dir']) {
+      document.getElementById(id)?.addEventListener('input', redraw);
+    }
+    const exposure = document.getElementById('m4-exposure') as HTMLInputElement | null;
+    exposure?.addEventListener('input', () => {
+      const out = document.getElementById('m4-exposure-out');
+      if (out) out.textContent = Number(exposure.value).toFixed(1);
+    });
+  }
+}
+
+let m4FrameRequested = false;
+function renderM4Coalesced(): void {
+  if (m4FrameRequested) return;
+  m4FrameRequested = true;
+  requestAnimationFrame(() => {
+    m4FrameRequested = false;
+    const ui = stageUi('m4');
+    if (ui) renderM4(ui);
+  });
 }
 
 /**
  * Headless verification hook (tools/verify-demo-remote.py): `?autorun`
- * runs the M2 stage, `?autorun=m3` the M3 stage, as soon as the capability
- * probe has a device (software-WebGPU verification box). `quality=low|…`
- * picks the M3 ray count.
+ * runs the M2 stage, `?autorun=m3` the M3 stage, `?autorun=m4` the M4
+ * stage, as soon as the capability probe has a device (software-WebGPU
+ * verification box). `quality=low|…` picks the ray-count preset and
+ * `bounces=N` the M4 bounce count.
  */
-function autorunStage(): 'm2' | 'm3' | null {
+function autorunStage(): 'm2' | 'm3' | 'm4' | null {
   if (typeof location === 'undefined') return null;
   const match = /[?&]autorun(?:=([^&]*))?/.exec(location.search);
   if (match === null) return null;
-  return match[1] === 'm3' ? 'm3' : 'm2';
+  return match[1] === 'm3' ? 'm3' : match[1] === 'm4' ? 'm4' : 'm2';
 }
 
 function wireAutorun(): void {
   const stage = autorunStage();
   if (stage === null) return;
-  if (stage === 'm3') {
-    const quality = new URLSearchParams(location.search).get('quality');
-    const select = document.getElementById('m3-quality') as HTMLSelectElement | null;
-    if (select && quality !== null && quality in QUALITY_RAY_COUNT) {
-      select.value = quality;
+  const params = new URLSearchParams(location.search);
+  const quality = params.get('quality');
+  if (stage !== 'm2' && quality !== null && quality in QUALITY_RAY_COUNT) {
+    const select = document.getElementById(`${stage}-quality`) as HTMLSelectElement | null;
+    if (select) select.value = quality;
+  }
+  if (stage === 'm4') {
+    const bounces = document.getElementById('m4-bounces') as HTMLInputElement | null;
+    const bouncesOut = document.getElementById('m4-bounces-out');
+    if (bounces && bouncesOut && params.get('bounces') !== null) {
+      bounces.value = params.get('bounces')!;
+      bouncesOut.textContent = bounces.value;
     }
   }
-  const run = stage === 'm2' ? runM2Stage : runM3Stage;
+  const run = stage === 'm2' ? runM2Stage : stage === 'm3' ? runM3Stage : runM4Stage;
   const tryRun = (attempt: number): void => {
     if (webgpuDevice !== null) {
       void run();
@@ -448,4 +673,5 @@ function wireAutorun(): void {
 void runProbe();
 wireRunner('m2');
 wireRunner('m3');
+wireRunner('m4');
 wireAutorun();

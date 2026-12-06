@@ -12,8 +12,8 @@
         <h1>lightmapper-web</h1>
         <p class="tagline">
           Godot&nbsp;4&rsquo;s GPU lightmapper, ported to WebGPU. This page will host the
-          Cornell-box bake demo (roadmap milestone M6); the G-buffer and direct-light
-          stages below already run on your GPU.
+          Cornell-box bake demo (roadmap milestone M6); the G-buffer, direct-light and
+          indirect-light stages below already run on your GPU.
         </p>
       </header>
 
@@ -79,13 +79,76 @@
       </section>
 
       <section class="card">
+        <h2>M4 — Indirect light + light probes</h2>
+        <p>
+          The M3 stages followed by the secondary kernel (<code>lm_secondary.wgsl</code>):
+          every covered texel casts cosine-weighted paths that gather the emission and the
+          light of the surfaces they hit — up to <em>bounces</em> times, ending early by
+          Russian roulette — dispatched in region × ray chunks. Then the light-probe kernel
+          (<code>lm_light_probes.wgsl</code>) casts paths from every probe and projects
+          their light onto spherical harmonics.
+        </p>
+        <p class="hint">
+          The slider only sets the display exposure of the tone-mapped previews — the
+          readbacks are HDR (rgbah). With 0 bounces the lightmap is the direct light and
+          only the probes are traced (each probe path takes at least one bounce).
+        </p>
+        <div class="controls">
+          <label for="m4-quality"
+            >Quality
+            <select id="m4-quality">
+              <option value="low">Low — 32 rays</option>
+              <option value="medium" selected>Medium — 128 rays</option>
+              <option value="high">High — 512 rays</option>
+              <option value="ultra">Ultra — 2048 rays</option>
+            </select>
+          </label>
+          <label for="m4-bounces"
+            >Bounces <input id="m4-bounces" type="range" min="0" max="16" step="1" value="3" />
+            <output id="m4-bounces-out">3</output></label
+          >
+          <label for="m4-exposure"
+            >Exposure <input id="m4-exposure" type="range" min="0.1" max="16" step="0.1" value="4" />
+            <output id="m4-exposure-out">4.0</output></label
+          >
+          <button id="run-m4" class="stage-button" disabled>Run M4 stage</button>
+          <button id="cancel-m4" class="stage-button secondary" disabled>Cancel</button>
+        </div>
+        <div class="controls">
+          <label for="m4-probe-dir"
+            >Light probes, light arriving from
+            <select id="m4-probe-dir">
+              <option value="up" selected>above (+y)</option>
+              <option value="down">below (−y)</option>
+              <option value="px">+x</option>
+              <option value="nx">−x</option>
+              <option value="pz">+z</option>
+              <option value="nz">−z</option>
+            </select></label
+          >
+          <label for="m4-probe-layer"
+            >Level <input id="m4-probe-layer" type="range" min="0" max="0" step="1" value="0" />
+            <output id="m4-probe-layer-out">–</output></label
+          >
+        </div>
+        <p class="hint">
+          The probe map is a top-down view of one lattice level of the scene's probes (Godot&rsquo;s
+          default <code>subdiv&nbsp;8</code> placement). Each probe is colored by what a white
+          diffuse surface facing the selected direction would reflect there, evaluated from its
+          nine spherical-harmonic coefficients the way Godot&rsquo;s renderer does.
+        </p>
+        <p id="m4-status" class="stage-status">Waiting for the capability probe…</p>
+        <div id="m4-output" class="stage-output"></div>
+      </section>
+
+      <section class="card">
         <h2>Roadmap status</h2>
         <ul id="roadmap-status">
           <li data-state="done"><b>M0 — Foundations</b> repo, CI (typecheck + unit + naga WGSL validation), demo shell, bit-exact hash &amp; struct-layout ports</li>
           <li data-state="done"><b>M1 — Data plane</b> scene API, atlas packer, acceleration structure</li>
           <li data-state="done"><b>M2 — G-buffer</b> split raster passes, un-occlusion</li>
           <li data-state="done"><b>M3 — Direct light</b> primary kernel, soft shadows, transparency</li>
-          <li data-state="todo"><b>M4 — Indirect + probes</b> bounce kernel, environment, light probes</li>
+          <li data-state="done"><b>M4 — Indirect + probes</b> bounce kernel, path tracing, SH light probes</li>
           <li data-state="todo"><b>M5 — Finishing</b> JNLM denoise, seam blending, dilate</li>
           <li data-state="todo"><b>M6 — Demo</b> full Cornell-box bake in this page</li>
         </ul>

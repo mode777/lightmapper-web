@@ -215,3 +215,30 @@ a {
   margin: 0.75rem 0 0.5rem;
   font-size: 0.95rem;
 }
+
+/* M4 probe overlay (top-down map of one probe lattice level + hover readout) */
+
+.probe-block {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 0.5rem 1rem;
+  margin-bottom: 0.75rem;
+}
+
+.probe-map {
+  border: 1px solid #2a323d;
+  border-radius: 6px;
+  background: #0b0e12;
+  max-width: 100%;
+  height: auto;
+  cursor: crosshair;
+}
+
+.probe-hover {
+  flex: 1 1 220px;
+  margin: 0;
+  font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  font-size: 0.78rem;
+  color: var(--muted);
+}

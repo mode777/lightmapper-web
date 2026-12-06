@@ -7,6 +7,7 @@ export * from './layout/structs.js';
 export * from './scene/types.js';
 export * from './scene/lights.js';
 export * from './scene/probes.js';
+export * from './scene/probe-sh.js';
 export * from './scene/bake-scene.js';
 export * from './atlas/stb-rect-pack.js';
 export * from './atlas/pack.js';

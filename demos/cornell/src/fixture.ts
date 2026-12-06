@@ -148,6 +148,22 @@ function wallMesh(q: Quad): {
 /** Room: x ∈ [−2, 2], y ∈ [0, 3], z ∈ [−2.5, 2.5], viewed from inside. */
 const ROOM = { hx: 2, hy: 1.5, hz: 2.5 };
 
+/** The two boxes' footprints (x/z center and half-extent), for top-down drawings of the scene. */
+export const FIXTURE_PLAN = {
+  room: { hx: ROOM.hx, hz: ROOM.hz },
+  boxes: [
+    { cx: -1.15, cz: -1.55, hx: 0.5, hz: 0.5 }, // tall box (left-back)
+    { cx: 1.05, cz: 1.45, hx: 0.7, hz: 0.7 }, // short box (right-front)
+  ],
+} as const;
+
+/**
+ * Light-probe placement: Godot `LightmapGI`'s default
+ * (`GENERATE_PROBES_SUBDIV_8`). Consumed from M4 on (the light-probe pass);
+ * the positions also widen the acceleration bounds, exactly as in Godot.
+ */
+const PROBE_SUBDIV = 'subdiv_8' as const;
+
 /** Build the fixture scene (deterministic). */
 export function fixtureScene(): BakeScene {
   const scene = new BakeScene();
@@ -209,6 +225,9 @@ export function fixtureScene(): BakeScene {
   // Lights (consumed from M3 on; they ride along for buffer parity).
   scene.addOmniLight({ position: [0, 2.62, 0], color: [1, 0.96, 0.9], energy: 3, range: 9, size: 0.35, shadowBlur: 0.1 });
   scene.addDirectionalLight({ direction: [0.25, -1, 0.15], color: [0.65, 0.75, 0.9], energy: 0.25 });
+
+  // Light probes on a lattice around the geometry (consumed from M4 on).
+  scene.generateProbes(PROBE_SUBDIV);
 
   return scene;
 }
