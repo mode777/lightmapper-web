@@ -291,6 +291,46 @@ new ADR that references the old one — never edit history.
   new ADR that supersedes this one *for that item* and updates its pin.
   They are candidates for upstream PRs; when a later reference commit
   includes an upstream fix (ADR-0013), the pin changes with the commit bump.
+  *Addendum (2026-12-06, M4):* the indirect pass added §9.6–9.10 to the
+  list — the chart-edge band, the f16 accumulation across ray chunks,
+  rasterizer snapping, the double ray bias and coplanar faces — each
+  reproduced and pinned by `tools/selfcheck/m4-indirect-light.js`.
+
+## ADR-0018: The lightmap ping-pongs per slice instead of a read-modify-write image
+
+- **Status:** Accepted (2026-12-06)
+- **Context:** Upstream's secondary pass accumulates into `accum_light`, a
+  read_write rgba16f storage image (`imageLoad` + `imageStore` in one
+  dispatch), one submit-and-sync per ray chunk. Core WebGPU admits
+  read-write storage textures for r32uint / r32sint / r32float only; Dawn
+  rejects rgba16float ReadWrite (RISKS R4, as for un-occlusion in
+  ADR-0004). Alternatives: (a) accumulate in r32float and convert at the
+  end — changes every texel's arithmetic and with it the f16 chunk drift of
+  playbook §9.7, i.e. the result; (b) accumulate in a storage buffer and
+  blit — a full-atlas copy per chunk; (c) ping-pong between two rgba16f
+  textures.
+- **Decision:** (c). `lm_secondary.wgsl` reads one texture and writes
+  another of the same format (`accum_light` sampled, `dest_light`
+  write-only — upstream binds `light_dest_tex` at that binding with the
+  comment "Unused"). The driver alternates them per ray chunk exactly where
+  upstream submits and syncs, **with the parity tracked per atlas slice**
+  (`secondaryChunkParity`): each slice's running sum starts in
+  `light_accum_tex` (the direct lightmap) and its chunk k reads what its
+  chunk k−1 wrote. The texel arithmetic is upstream's (load → add in f32 →
+  store f16), so the drift of §9.7 is reproduced bit for bit. Should a
+  dispatch plan ever give slices different chunk counts, the stage gathers
+  the odd ones back into `light_accum_tex` — upstream's invariant after the
+  pass: one texture holds the whole lightmap.
+- **Consequences:** No optional feature needed; two atlas-sized rgba16f
+  textures per bake (one already existed as the primary pass's unused
+  `light_dest_tex` stand-in). The parity is the price. The first version of
+  the loop counted chunks *globally*; since a chunk rewrites only its own
+  slice's texels, the second slice of every two-slice scene then read a
+  texture that was still empty where it looked and came back black —
+  invisible to every one-slice unit test and micro-scene, caught by the
+  two-slice `backPane` check on the device. It is pinned three ways in
+  `test/m4-driver.test.ts`: the pure parity, the bind-group sequence, and
+  which texture each slice's lightmap is read back from.
 
 ## ADR-0017: One orchestrator, one public entry point per milestone
 

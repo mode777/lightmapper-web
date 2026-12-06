@@ -5,18 +5,19 @@ package that bakes lightmap atlases and light probes for arbitrary scenes —
 no engine, no server, no native build step. Feed it meshes, lights and an
 environment; get HDR lightmaps back.
 
-> Status: **M3 done** — the CPU data plane (scene model, unwrap via xatlas,
+> Status: **M4 done** — the CPU data plane (scene model, unwrap via xatlas,
 > atlas packer, acceleration structure) is byte-verified against C++
-> extractions of the upstream code, and two GPU stages are live: the
-> G-buffer (split raster passes + edge expansion, un-occlusion) and the
+> extractions of the upstream code, and three GPU stages are live: the
+> G-buffer (split raster passes + edge expansion, un-occlusion), the
 > **direct-light pass** (Halton texel anti-aliasing, Vogel-disk soft shadows,
-> transparency). Both run on WebGPU and are checked analytically against
-> closed-form expectations on a software-WebGPU browser. Next: indirect
-> light + probes (M4). See the [roadmap](docs/ROADMAP.md) for the path to a
-> working browser demo.
+> transparency) and the **indirect pass** (path-traced bounces, SH
+> directional lightmaps, light probes). All run on WebGPU and are checked
+> analytically against closed-form expectations on a software-WebGPU
+> browser. Next: denoising and seam blending (M5). See the
+> [roadmap](docs/ROADMAP.md) for the path to a working browser demo.
 >
-> 🎬 **Live demo (WebGPU probe + M2 G-buffer + M3 direct light):**
-> https://mode777.github.io/lightmapper-web/
+> 🎬 **Live demo (WebGPU probe + M2 G-buffer + M3 direct light + M4 bounce
+> light and probes):** https://mode777.github.io/lightmapper-web/
 
 ## Why this exists
 

@@ -6,13 +6,14 @@ Implementation files (TS + WGSL) must stay in lock-step with it.*
 
 ## 1. Public API sketch (M1 target; refinements welcome via ADR)
 
-> **Realized so far (ADR-0017):** `bakeGBuffer(scene, options)` (M2) and
-> `bakeDirectLight(scene, options)` (M3) — one public entry point per
-> milestone over one internal pipeline; the `bake()` below is the target
-> once the stage graph is complete. Both take the options that apply from
-> the sketch (`bias`, `atlasMaxSize`, `supersampling`, `denoise`,
-> `exposureNormalization`, `onProgress`, `device`) and resolve to
-> `{ ok: false, error }` or `{ ok: true, …readbacks, destroy() }`:
+> **Realized so far (ADR-0017):** `bakeGBuffer(scene, options)` (M2),
+> `bakeDirectLight(scene, options)` (M3) and `bakeIndirectLight(scene,
+> options)` (M4) — one public entry point per milestone over one internal
+> pipeline; the `bake()` below is the target once the stage graph is
+> complete. All take the options that apply from the sketch (`bias`,
+> `atlasMaxSize`, `supersampling`, `denoise`, `exposureNormalization`,
+> `onProgress`, `device`) and resolve to `{ ok: false, error }` or
+> `{ ok: true, …readbacks, destroy() }`:
 >
 > ```ts
 > bakeGBuffer(scene, opts)       // → position / unocclude / normal atlases (M2)
@@ -20,6 +21,12 @@ Implementation files (TS + WGSL) must stay in lock-step with it.*
 >   // → lightmap: Uint16Array[] (rgbah)  — light_accum_tex, the direct lightmap
 >   // → lightSource: Uint16Array[]        — light_source_tex, what bounces read (§6)
 >   // → rayCount                           — the clamped ray count the pass ran with
+> bakeIndirectLight(scene, opts) // (M4) + bounces, bounceIndirectEnergy, textureForBounces,
+>   //                               raysPerPass, probeQuality, bakeDirectionalSH
+>   // → lightmap: Uint16Array[] — light_accum_tex after the bounce pass: direct + indirect
+>   //                          (4 entries per slice with bakeDirectionalSH, L1 packed)
+>   // → directLight / lightSource — the primary pass's two atlases (§6)
+>   // → probes: { positions, sh9 } | null, probeRayCount, rayCount
 > ```
 
 > **A lone flat mesh is refused** (ADR-0016, playbook §9.5): a scene whose
@@ -110,6 +117,16 @@ Semantics notes:
 - Rasterized atlas orientation: texel row 0 is uv `v = 0`, as upstream on
   Vulkan (the port flips clip-space Y — playbook §3).
 - Cancellation is cooperative between regions/draws; see ARCHITECTURE §6.
+- **Probes (M4).** `addProbe` positions come first, then those of
+  `generateProbes(mode)`. With generation *disabled* Godot still creates 8
+  probes on the grown bounds' endpoints, so a bake with one user probe
+  reports nine; the n-th user probe is index n. Probes integrate *indirect*
+  light only and trace at least one bounce even at `bounces: 0` (§6 has
+  the coefficient layout; `probeIrradiance` evaluates them with Godot's
+  renderer math).
+- **SH lightmaps (M4, `bakeDirectionalSH`).** Each ray adds
+  `light × (¼, dir.y, dir.z, dir.x)` to four layers; after the bounce pass
+  `lm_pack_l1.wgsl` stores L1 as ratios of L0 on a 0.5-centred scale (§6).
 
 ## 2. Quality presets (Godot defaults, `register_types.cpp`)
 
@@ -296,6 +313,9 @@ Realized so far:
 | `lm_unocclude` | 0 = `position_src` texture_2d_array (rgba32f, unfilterable-float), 1 = `unocclude_src` (same), 2 = `position_dst` storage rgba32f write, 3 = `unocclude_dst` storage rgba32f write — **PORT** ping-pong, upstream uses read_write images |
 | `lm_dilate` | 0 = dest storage rgba16f write, 1 = source texture array |
 | `lm_primary` | 0 = `dest_light` storage rgba16f write (driver: `light_source_tex`), **1 omitted** (upstream binds `light_dest_tex` here, "will be unused"), 2 = `source_position` texture (rgba32f, unfilterable-float), 3 = `source_normal` texture (rgba16f), 4 = `accum_light` storage rgba16f write (driver: `light_accum_tex`), 5 = `shadowmask` storage rgba8unorm write — **PORT** (ADR-0015): only used with `USE_SHADOWMASK`; the driver binds a 1×1×1 stand-in while the variant is off, 6 = area-light atlas (post-M6, not declared) |
+| `lm_secondary` | 0 = `dest_light` storage rgba16f write — the ping-pong *destination* (upstream's "unused" binding, ADR-0018), 1 = `source_light` texture (the primary pass's `light_source_tex`; declared by `lm_indirect_light_inc.wgsl`, the same number in the probes kernel), 2 = `source_position` texture (rgba32f), 3 = `source_normal` texture (rgba16f), 4 = `accum_light` texture (rgba16f, sampled — **PORT** ping-pong: upstream reads and writes one read_write image), 5 = `environment` texture_2d (rgba16f, ADR-0006), 6 = area-light atlas (post-M6, not declared) |
+| `lm_light_probes` | 0 = `light_probes` storage buffer **read_write** (`vec4<f32>[]`, 9 per probe, 144 B — the port's one read_write buffer; with the base set's seven that is WebGPU's core guarantee of 8 per stage exactly, ADR-0005), 1 = `source_light` texture (as above), 2 = `environment` texture_2d (rgba16f) — the same panorama at another binding number than in `lm_secondary`, which is why the include takes it as a function parameter, 6 = area-light atlas (post-M6, not declared) |
+| `lm_pack_l1` | 0 = `dest_light` storage rgba16f write, 1 = `source_light` texture (sampled) — source and destination must differ (upstream SWAPs its two light textures); no pipeline override constant (an `override` nothing reachable uses is not in the module's interface, playbook §5.21) |
 
 ### group 2 — per-dispatch `Params`
 
@@ -319,8 +339,23 @@ group at index 1.
   `indirect_energy`, the bounce and probe passes' input — upstream's
   `2_light_primary_*.exr` dump). Alpha is 1 where the kernel stored a texel
   and 0 where the atlas is empty.
-- Probes: positions + 9×3 SH coefficients per probe (Godot scales by
-  `4 / ray_count` on the final chunk — preserve).
+- Indirect light (M4, `bakeIndirectLight`): `lightmap` is `light_accum_tex`
+  after the secondary pass — direct + bounces (§5, ADR-0018 for how it
+  accumulates across ray chunks); `directLight` is the same texture right
+  after the primary pass, so `lightmap − directLight` is the indirect
+  contribution; `lightSource` as above. With `bakeDirectionalSH` there are
+  four entries per atlas slice, after `lm_pack_l1.wgsl`: L0 as stored by
+  the bounce pass, and L1n1 / L1n0 / L1p1 each as
+  `clamp(c / (L0·8 + 1e-6) + 0.5, 0, 1)` — the format the renderer samples
+  (it reconstructs `L0·4·(p − 0.5)`), kept as upstream writes it.
+- Probes (M4): `positions` (xyz per probe) and `sh9` — 9 coefficients × rgb
+  per probe, 27 floats, in Godot's order (L0, L1n1 (y), L1n0 (z), L1p1 (x),
+  L2n2, L2n1, L20, L2p1, L2p2), already scaled by the kernel's
+  `4 / ray_count`. With probe generation disabled the bake still carries
+  Godot's 8 bounds-endpoint probes after the user's.
+  `probeIrradiance` / `probeIrradianceOverPi` (`core/scene/probe-sh.ts`)
+  evaluate them with the renderer's own math — consumer-side helper, not a
+  port of lightmapper code.
 - Shadowmasks (optional): r8 per slice.
 
 ## 7. Naming & style

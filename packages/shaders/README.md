@@ -53,27 +53,32 @@ See `docs/PORTING_PLAYBOOK.md` and `docs/DESIGN.md §5` for the full contract:
 |---|---|---|
 | `lm_dilate.wgsl` | `lm_compute.glsl#dilate` | ✅ ported (reference example) |
 | `lm_unocclude.wgsl` | `lm_compute.glsl#unocclude` | ✅ ported (M2) — ping-pong (sampled sources + write-only destinations; upstream's read_write rgba32f images are not portable) |
-| `lm_primary.wgsl` | `lm_compute.glsl#primary` | ✅ ported (M3) — `USE_SH_LIGHTMAPS` / `USE_SHADOWMASK` as override constants (ADR-0015; **compiled and naga-validated, not yet executed on a GPU** — the driver support lands with M4/M5); upstream binding 1 ("will be unused") not declared; verified analytically on software WebGPU (`tools/verify-demo-remote.py --stage m3`) |
-| `lm_secondary.wgsl` | `lm_compute.glsl#secondary` | ⬜ M4 |
-| `lm_light_probes.wgsl` | `lm_compute.glsl#light_probes` | ⬜ M4 |
-| `lm_pack_l1.wgsl` | `lm_compute.glsl#pack_coeffs` | ⬜ M5 |
+| `lm_primary.wgsl` | `lm_compute.glsl#primary` | ✅ ported (M3) — `USE_SH_LIGHTMAPS` / `USE_SHADOWMASK` as override constants (ADR-0015); the SH variant runs end to end since M4 (`bakeDirectionalSH`), the shadowmask variant is still compiled and naga-validated only (driver support lands with M5); upstream binding 1 ("will be unused") not declared; verified analytically on software WebGPU (`tools/verify-demo-remote.py --stage m3`) |
+| `lm_secondary.wgsl` | `lm_compute.glsl#secondary` | ✅ ported (M4) — ping-pong accumulation instead of a read_write rgba16f image (ADR-0018); the path loop is in `lm_indirect_light_inc.wgsl`; the panorama is a function parameter (binding 5 here, 2 in the probes kernel); verified analytically (`--stage m4`: 15 light-map checks) |
+| `lm_light_probes.wgsl` | `lm_compute.glsl#light_probes` | ✅ ported (M4) — read_write storage buffer across ray chunks (the port's one); `4 / ray_count` on the final chunk; verified analytically (`--stage m4`: 7 probe checks) |
+| `lm_pack_l1.wgsl` | `lm_compute.glsl#pack_coeffs` | ✅ ported (M4) — L1 as ratios of `8·L0` on a 0.5-centred scale; names no pipeline override constant (playbook §5.21); verified by the `shLightmaps` checks |
 | `lm_denoise.wgsl` | `lm_compute.glsl#denoise` (JNLM) | ⬜ M5 |
 | `lm_raster.wgsl` (split pass A/B + edge expansion) | `lm_raster.glsl` | ✅ ported (M2) — flips clip-space Y (Vulkan Y-down → WebGPU Y-up) |
 | `lm_blendseams_lines.wgsl` | `lm_blendseams.glsl#lines` | ⬜ M5 |
 | `lm_blendseams_triangles.wgsl` | `lm_blendseams.glsl#triangles` | ⬜ M5 |
 | `lm_common_inc.wgsl` (shared) | `lm_common_inc.glsl` | ✅ ported (M2) |
-| `lm_trace_inc.wgsl` (shared) | `lm_compute.glsl` traversal core | ✅ ported (M2; `trace_ray_closest_hit_triangle_albedo_alpha` added in M3) |
+| `lm_trace_inc.wgsl` (shared) | `lm_compute.glsl` traversal core | ✅ ported (M2; `trace_ray_closest_hit_triangle_albedo_alpha` added in M3, `trace_ray_closest_hit_triangle` in M4) |
 | `lm_params_inc.wgsl` (shared) | `lm_compute.glsl` push constant | ✅ ported (M3) |
-| `lm_direct_light_inc.wgsl` (shared) | `lm_compute.glsl#(direct light)` | ✅ ported (M3) — area-light branch omitted (post-M6) |
+| `lm_direct_light_inc.wgsl` (shared) | `lm_compute.glsl#(direct light)` | ✅ ported (M3; the direction generators added in M4) — area-light branch omitted (post-M6) |
+| `lm_indirect_light_inc.wgsl` (shared) | `lm_compute.glsl#(indirect light)` | ✅ ported (M4) — `trace_indirect_light` / `trace_environment_color`, included by the secondary and probes kernels |
 
 All files are validated by `tools/wgsl-check` (naga) in CI
 (`npm run check:shaders` locally if you have Rust installed).
 
-Several `GODOT-QUIRK` markers in the M3 kernels describe upstream *defects*
-that the port reproduces on purpose (no direct shadows on down-facing
-normals, soft shadows tracing only half their rays, a NaN for ray counts
-below 32, light leaks at occluder silhouettes). They are listed with
-evidence in `docs/PORTING_PLAYBOOK.md §9`; changing one needs an ADR.
+Several `GODOT-QUIRK` markers in the kernels describe upstream *quirks*
+that the port reproduces on purpose. From M3 (defects): no direct shadows
+on down-facing normals, soft shadows tracing only half their rays, a NaN
+for ray counts below 32, light leaks at occluder silhouettes. From M4: a
+transparent hit does not consume a bounce and says so through unsigned
+wrap-around (`depth -= 1u`), of two coplanar faces the front one wins, and a
+path skips every surface within the bias of its already-biased origin. They
+are listed with evidence in `docs/PORTING_PLAYBOOK.md §9`; changing one
+needs an ADR.
 
 Before asking for visual verification of a raster stage, run
 `python3 tools/verify-demo-remote.py` (see `docs/PORTING_PLAYBOOK.md §7`):

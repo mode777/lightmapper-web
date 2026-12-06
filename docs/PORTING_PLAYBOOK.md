@@ -34,11 +34,11 @@ Pinned commit: `67421f36e5069e62573c44beb8dd2f8f91e065b0` (master 2026-11-20;
 | `lm_raster.wgsl` (+split variant) | `lm_raster.glsl` | gbuffer raster (vertex+fragment) | raster | M | **DONE (M2)** — split passes are two fragment entry points (ADR-0004 note); `dpdx/dpdy` for texel size; half-pixel uv_offset; `FA_SMOOTHEN_POSITION`; wireframe→edge expansion (ADR-0007); flat varyings; vertex pulling |
 | `lm_blendseams_lines.wgsl` | `lm_blendseams.glsl#lines` | raster | raster | M | line-list; seams indexing (`seam_subidx` 0..3 pairing); push constants per draw |
 | `lm_blendseams_triangles.wgsl` | `lm_blendseams.glsl#triangles` | raster | raster | E | z-mask draw; blend=0 |
-| `lm_secondary.wgsl` | `lm_compute.glsl#secondary` | compute | 8×8 | H | `trace_indirect_light` full path loop; `depth -= 1` transparency juggling; Russian roulette; emission × albedo_alpha.a; `USE_LIGHT_TEXTURE_FOR_BOUNCES` → override constant (ADR-0015); reads `source_light` = the M3 `lightSource` readback; env equirect mapping. Note `trace_indirect_light` calls `trace_direct_light(…, false, …)` — the hard-shadow branch with `p_position` reassignment |
+| `lm_secondary.wgsl` (+ `lm_indirect_light_inc.wgsl`) | `lm_compute.glsl#secondary` | compute | 8×8 | H | **DONE (M4)** — the path loop (`trace_indirect_light`, `trace_environment_color`) lives in `lm_indirect_light_inc.wgsl`, shared with the probes kernel so it exists once; the `depth -= 1u` transparency juggling is *used* (unsigned wrap-around is defined arithmetic in WGSL); Russian roulette; emission × `albedo_alpha.a`; `USE_LIGHT_TEXTURE_FOR_BOUNCES` is an override constant (ADR-0015) that does not prune bindings, so `source_light` (the M3 `lightSource` readback) is always bound; the panorama is an rgba16f **function parameter** (binding 5 here, 2 in the probes kernel — an include must stay valid on its own); `trace_ray_closest_hit_triangle` added to `lm_trace_inc.wgsl`; Tint rejects swizzle compound assignment (§5.23). Accumulation **ping-pongs** between two textures instead of a read_write image, parity per slice (ADR-0018). Verified analytically: 15 light-map checks, 0 mismatches (`verify-demo-remote.py --stage m4`) |
 | `lm_unocclude.wgsl` | `lm_compute.glsl#unocclude` | compute | 8×8 | M | **DONE (M2)** — ping-pong instead of read_write rgba32f images (sampled sources + write-only destinations); `bias×10` quirk; store mask into unocclude.r; validated analytically by `tools/verify-demo-remote.py` |
 | `lm_primary.wgsl` | `lm_compute.glsl#primary` | compute | 8×8 | H | **DONE (M3)** — traversal via `lm_trace_inc.wgsl` (+`trace_ray_closest_hit_triangle_albedo_alpha`); `trace_direct_light` and its helpers in `lm_direct_light_inc.wgsl`; `Params` from `lm_params_inc.wgsl`. SH L1 and shadowmask variants are override constants (ADR-0015) — compiled, not yet executed (their driver support is M4/M5 work). Reproduces the upstream defects §9.1–9.3 on purpose. Verified analytically: 9 micro-scenes + fixture regions, 0 mismatches (`verify-demo-remote.py --stage m3`) |
-| `lm_light_probes.wgsl` | `lm_compute.glsl#light_probes` | compute | 64×1×1 | M | one invocation per probe; SH L2 table; accumulate across dispatches when `ray_from > 0`; final-chunk `×4/ray_count`; `generate_sphere_uniform_direction` still to port (the direction generators are the one piece of lm_compute.glsl's common section M3 did not need) |
-| `lm_pack_l1.wgsl` | `lm_compute.glsl#pack_coeffs` | compute | 8×8 | E | divide-by-8L0 quirk; clamp + 0.5 |
+| `lm_light_probes.wgsl` | `lm_compute.glsl#light_probes` | compute | 64×1×1 | M | **DONE (M4)** — one invocation per probe; the SH L2 basis and the `4 / ray_count` scaling on the final chunk (`ray_to == ray_count`); accumulates across dispatches in its own **read_write storage buffer** — the port's one, and with the base set's seven exactly WebGPU's core guarantee of 8; the direction generators moved into `lm_direct_light_inc.wgsl`. With probe generation *disabled* a bake still carries Godot's 8 bounds-endpoint probes after the user's, so the n-th user probe is index n (analytic checks index their own). Verified analytically: 7 probe checks, 0 mismatches |
+| `lm_pack_l1.wgsl` | `lm_compute.glsl#pack_coeffs` | compute | 8×8 | E | **DONE (M4)** — each L1 coefficient as a ratio of L0 on a 0.5-centred scale, `c / (8·L0 + 1e-6) + 0.5` (the renderer reads it back as L0·4·(p − 0.5)); dispatched once per slice over the whole atlas into the *other* light texture (upstream SWAPs); names **no pipeline override constant** — the shared include declares `cluster_aabb_offset_u32`, but nothing this kernel reaches uses it, and an override nothing uses is not in a module's interface (§5.21). Verified: both `shLightmaps` micro-scenes score all four packed layers |
 | `lm_dilate.wgsl` | `lm_compute.glsl#dilate` | compute | 8×8 | E | **DONE — reference example** |
 | `lm_denoise.wgsl` | `lm_compute.glsl#denoise` | compute | 8×8 | H | JNLM: verbatim constants; patch window 3; feature weights; SH 4-slice mode (`×4` L0 delta); region chunking (size/2 for SH); keep MIT attribution block |
 
@@ -57,7 +57,8 @@ post-M6.)
 | `accel/grid.ts` | `_plot_triangle_into_triangle_index_list` | M | recursive 8-way; `triangle_box_overlap` port (core/math/geometry_3d.h — read it!); `cell_index = x + y·g + z·g²`. A lone flat mesh can fall exactly on the split planes and plot nothing — upstream fragility, §9.5 (the driver refuses such a bake with an explanation) |
 | `accel/clusters.ts` | `_sort_triangle_clusters` | M | median split on longest axis; `next_pow2(count/2)` lower-bounded by cluster size; cluster indices layout for merged buffer (ADR-0005) |
 | `accel/bounds.ts` | AABB merge/grow | E | grow by 0.1; include probe positions |
-| `driver/*.ts` | `bake()` stage graph | H | M2+M3 subset ✅ — one orchestrator (`bake.ts`: CPU steps, then `createGpuBake` shared state → `stages/gbuffer.ts` → `stages/direct-light.ts`), entered through `bakeGBuffer` / `bakeDirectLight` (ADR-0017); region loop with submit + `onSubmittedWorkDone` per region (ADR-0009), `markSynced` on the params ring after each; validation scopes per unit (`error-scope.ts`). Still to port with M4+: ray-chunk loops, texture ping-pongs (`SWAP`s), probe buffer retrieval. Unit-tested against a recording fake device (`test/m3-driver.test.ts`) |
+| `scene/probes.ts` | `LightmapGI::_bake` "STEP 2, CREATE PROBES" (+ `_plot_triangle_into_octree`, `_gen_new_positions_from_octree`) | M | probe bounds grown by `size.length()·0.001` *and* cell-snapped on the non-longest axes (grids extend past the geometry); 8 endpoint probes even with generation *disabled* — they come after the user's; generated probes within `cell_size·0.5` of a user probe are dropped; positions recomputed as `bounds.position + Vector3i(pos)·cell` |
+| `driver/*.ts` | `bake()` stage graph | H | M2–M4 subset ✅ — one orchestrator (`bake.ts`: CPU steps, then `createGpuBake` shared state → `stages/gbuffer.ts` → `stages/direct-light.ts` → `stages/indirect-light.ts` → `stages/light-probes.ts` → `stages/pack-l1.ts`), entered through `bakeGBuffer` / `bakeDirectLight` / `bakeIndirectLight` (ADR-0017); region loop with submit + `onSubmittedWorkDone` per region (ADR-0009), `markSynced` on the params ring after each; validation scopes per unit (`error-scope.ts`). M4 added the ray-chunk loops (one submit and one await per chunk, where upstream syncs): the lightmap **ping-pongs between `light_accum_tex` and `light_dest_tex`, parity tracked per slice** (ADR-0018 — a global chunk count loses every second slice's light), the probes accumulate in a read-modify-write buffer, and SH lightmaps pack their L1 layers after the bounce pass. Still to port with M5: denoise, the dilate wiring, blendseams. Unit-tested against a recording fake device that also applies WebGPU's pipeline-constant rule (`test/m4-driver.test.ts`, `test/helpers/fake-gpu.ts`) |
 | `driver/readback.ts` | `texture_get_data` usage | M | 256 B row alignment; rgbah/rgba8 decode; per-slice staging buffers |
 | `lights.ts` | `add_*_light` field packing | E | `size = tan(angular_distance)`; `inv_spot_attenuation = 1/attenuation`; area fields unused until post-M6 |
 | `unwrap/index.ts` | `xatlas_unwrap/register_types.cpp` | E | watlas options: `fixWinding`, `padding 1`, `maxChartSize 4094`, `blockAlign`, `texelsPerUnit 1/texelSize`; normalize UVs by atlas dims; degenerate-triangle epsilon filter |
@@ -261,6 +262,28 @@ flow stage by stage. When wiring a new kernel:
     A full-readback hash (`tools/selfcheck`-style: FNV + sum over every
     f16 word, same bake at several positions in a page, across page loads)
     settles determinism in a minute; three such runs agreed bit for bit.
+21. **A pipeline constant must be in the module's interface.** WGSL drops an
+    `override` that nothing reachable from the entry point uses, and
+    `createComputePipeline({ constants })` naming one that is gone is a
+    validation error — silent like all of them: the pipeline is invalid and
+    every dispatch a no-op. `lm_pack_l1.wgsl` includes the shared
+    `cluster_aabb_offset_u32` but never traces, so the driver must not pass
+    it. The SH-lightmap path shipped with exactly that fault and every unit
+    test passed, because nothing looked at the shader; the first SH bake on
+    a real device found it ("Pipeline overridable constant … not found").
+    The recording fake now derives a module's real interface from its
+    source (`shaderInterfaceOverrides`: the functions reachable from the
+    entry point, and the overrides they read) and fails the next error
+    scope on a constant outside it.
+22. **Read-write storage *buffers* are fine where storage *textures* are
+    not.** Core WebGPU admits read-write storage textures for r32uint /
+    r32sint / r32float only (ADR-0004, ADR-0018); a storage *buffer* may be
+    `read_write` whatever it holds. That is how the probe pass accumulates
+    across its ray chunks exactly like upstream while the lightmap has to
+    ping-pong.
+23. **Tint rejects swizzle compound assignment.** `sh_accum[j].rgb += light`
+    does not compile ("cannot assign to value with type 'vec3<f32>'"); write
+    the whole vector — `sh_accum[j] = vec4<f32>(sh_accum[j].rgb + …, sh_accum[j].a)`.
 
 ## 6. Memory & performance notes
 
@@ -276,7 +299,12 @@ flow stage by stage. When wiring a new kernel:
 - Measured on the verification box (SwiftShader, 3 vCPU), to plan runs by:
   the fixture's G-buffer stage ≈ 5 s; its direct-light stage ≈ 127–193 s at
   the `low` preset (≈ 400 k covered texels × 32 shadow rays, one submit per
-  512² region); the nine micro-scenes ≈ 1 min in total. The cost is in the
+  512² region); the nine micro-scenes ≈ 1 min in total. The whole M4
+  fixture bake on the demo page — G-buffer, direct light, one bounce of
+  32 rays per texel, 406 probes × 64 rays — takes ≈ 400 s on that box, and
+  its 23 micro-scenes (27 bakes, each preceded by its own small G-buffer
+  bake) a few minutes: `--stage m4` is a ten-minute round trip,
+  `--scenes-only` the cheap one. The cost is in the
   shadow rays, so a micro-scene is the cheap way to probe a kernel path and
   the fixture bake is the expensive confirmation.
 - Upstream's soft-shadow early inference (§9.2) means only the first half of
@@ -299,14 +327,33 @@ short box's umbra) and nine micro-scenes, one per code path of
 `trace_direct_light` — directional, hard shadow, spot cone + rim, range
 cut-off, the transparency chain, light masks / exposure, the up/down-facing
 shadow asymmetry, and a Vogel-disk penumbra against a Monte-Carlo replay of
-the kernel's own sampling. It only needs `SSH_HOST/SSH_USER/SSH_PASSWORD`
-from the environment. A failing run means a driver bug or a regression in a
+the kernel's own sampling. `--stage m4` checks the indirect pass and the
+probes the same way (`tools/selfcheck/m4-indirect-light.js`;
+`--scenes-only` skips the fixture's seven-minute bake). On the fixture:
+bounce light on every lit texel, colour bleeding from the red and green
+walls on the floor and in the probes, and probes outside the closed room
+no brighter than a rim leak (they cannot be exactly black — §9.6, §9.9).
+On 23 micro-scenes: every rule of the shared path loop where it closes to
+a formula — view factors from Lambert's formula for the first bounce and
+for emission gathering, the back-face and front-face transparency paths,
+the panorama mapping with and without rotation, the f16 accumulation
+across ray chunks bit for bit (§9.7), all four packed layers of the SH
+lightmaps, and the probes against sphere quadratures, including the
+double ray bias (§9.9) and coplanar faces (§9.10). It only needs
+`SSH_HOST/SSH_USER/SSH_PASSWORD` from the environment. A failing run means a driver bug or a regression in a
 kernel; a passing M3 run says the direct lighting equals the *math* on
 software WebGPU — it still says nothing about parity with a real GPU or
 with native Godot; that is what the goldens below are for. Extend the
 self-check when a new stage lands, and keep its harness executable against
-a stub in CI (`packages/core/test/m3-selfcheck-harness.test.ts`): a typo
-there costs a 3-minute remote round trip.
+a stub in CI (`packages/core/test/m3-selfcheck-harness.test.ts`,
+`m4-selfcheck-harness.test.ts` — the M4 one also runs its *fixture* part
+against a stub of the real demo scene: a read of an image object instead of
+its data once made every fixture region come back with 0 texels): a typo
+there costs a 3-minute remote round trip. Two more rules the M4 check
+taught: evaluate every reference at the texel's **G-buffer** position, not
+at the uv mapping (§9.8), and design micro-scenes around §9.5–§9.10 — the
+unit tests plot every scene's triangles to prove none sits on a split
+plane.
 Once the Pages deploy is green, point it at the published build instead —
 `--url https://mode777.github.io/lightmapper-web/` — which is the only
 check that the *deployed* site works (asset URLs, worker, embedded shaders),
@@ -353,14 +400,20 @@ about 2 minutes): a slower bake from the button is not a regression.
 - [ ] Roadmap checkbox + shader status table updated
 - [ ] If demo-visible: PR body mentions what to verify on Pages
 
-## 9. Upstream defects the M3 port reproduces on purpose
+## 9. Upstream quirks the port reproduces on purpose
 
-Rule 1 says port the behavior, quirks included. These are not odd tastes
-but outright bugs in `lm_compute.glsl` at the pinned commit (the first two
-are still in upstream's `4.6` branch). They are marked `// GODOT-QUIRK:` in
-the kernels, pinned by `tools/selfcheck/m3-direct-light.js` so that a
-change is deliberate (ADR-0016), and listed here because anyone comparing
-against native Godot will meet them.
+Rule 1 says port the behavior, quirks included. §9.1–9.5 are outright bugs
+in `lm_compute.glsl` and in the CPU grid plot at the pinned commit (the
+first two are still in upstream's `4.6` branch); §9.6–9.10, met by the
+indirect pass (M4), are places where the lightmapper's arithmetic behaves
+in ways nobody planned — some defects, some just consequences — and one
+(§9.8) is the platform's rather than Godot's. All of it is reproduced on
+purpose, marked `// GODOT-QUIRK:` in the kernels, and pinned — by
+`tools/selfcheck/m3-direct-light.js` for 9.1–9.3, by
+`tools/selfcheck/m4-indirect-light.js` for 9.6–9.10 — so that a change is
+deliberate (ADR-0016). They are listed here because anyone comparing against
+native Godot will meet them, and because an analytic check that ignores
+them fails for reasons that are not bugs.
 
 **9.1 — no direct shadows on surfaces facing straight down.**
 `trace_direct_light` builds its anti-aliasing frame with
@@ -444,3 +497,86 @@ with an explanation (`lone-flat-mesh.test.ts` pins the plot outcomes and
 the refusal). A fix — e.g. widening the bounds by one ulp per axis, or a
 tolerance in the plot's overlap test — is an algorithm change and needs an
 ADR.
+
+**9.6 — chart-edge bands.** Three atlases disagree by half a texel, and
+every atlas is empty outside a chart. The material images (albedo rgba8,
+emission rgbah) are rasterized at texel *centers*, `(n + ½)/N`, while the
+GPU G-buffer — and with it `light_source` — samples at `n + 1` (the
+half-pixel shift of §5). A bilinear lookup at a hit therefore blends with
+empty texels as soon as it falls within half a texel of the hit surface's
+chart edge: albedo alpha drops below 1 and the surface reads partly
+*transparent* and darker — the receiving end of the leak of §9.3. Godot
+behaves identically; real scenes rarely show it because their charts tile
+a lightmap densely, but single quads with inset charts do (the demo
+fixture's walls, `FULL_CHART` 0.02–0.98). Two consequences:
+
+- An analytic check has to keep every lookup a bounce can make on valid
+  texels: the M4 micro-scenes inset their charts by **1.4 texels** (albedo
+  at centers is valid from 1.4 on; `light_source` looks half a texel
+  further ahead, where the edge-expanded draw still covers the sample).
+- *Seen from outside*, the rim of such a wall is half "transparent": probes
+  above the fixture's ceiling read a faint leak through it — largest
+  coefficient 0.01–0.07, on 51 of 72 probes at 32-texel lightmaps, 34 at
+  128, 26 with full-width charts. No probe outside a closed room can
+  therefore be required to be exactly black; the fixture check asks that
+  every one stays below a fifth of the room's median.
+
+**9.7 — the lightmap accumulates every ray chunk into rgba16f, and the
+rounding does not average out.** The secondary pass adds
+`light / ray_count` to the accumulated texture once per chunk and stores
+f16 every time (a read-modify-write image upstream, the port's ping-pong
+with the same arithmetic — ADR-0018). A constant per-ray value drifts by a
+deterministic number of f16 units that grows with the chunk count.
+Measured on the GPU, bit for bit, for the constant 0.4 at Godot's 4 rays
+per pass: **+1, −4, +16, −65 ulp at 32, 128, 512, 2048 rays**; the worst
+found over 0.001–2.0 is 30 ulp at 512 rays and 110 ulp (≈ 6 %) at the
+ultra preset. Raising `raysPerPass` removes it (one chunk, one store) —
+which is why "fewer dispatches, same result" is false. Kept: the
+statistical micro-scenes bake one chunk, `envChunked` reproduces the walk
+bit for bit (8, 128 and a short 11th chunk), and `litWall:defaults` allows
+the drift at Godot's 128 chunks.
+
+**9.8 — where a texel's rays really start: the rasterizer snaps.** This one
+is the platform's (and upstream's with it). The compute kernels read each
+ray's origin from the G-buffer, and the G-buffer is whatever the rasterizer
+produced: vertex positions are snapped to a fixed-point grid — **1/16 of a
+pixel** on the verification box (SwiftShader; Vulkan's minimum of 4
+sub-pixel bits), typically 1/256 on hardware. A chart corner moves by up to
+1/32 texel. Invisible on the fixture's 256-texel charts (M2's "< 0.01
+texel" bound reads 0.005 there), but 0.38 % of the width of a 13-texel
+chart — and the rasterizer's frame has the half-pixel shift in it, so the
+corners land on odd sixteenths (1.9 → 1.875): a 13.2-texel chart rasterizes
+13.25 wide. That is enough to matter where a view factor changes fast: the
+first `frontPane` check read 16 % more hits at the pane's rim than the
+formula predicted, and matched to 0.04 % once the expectation was evaluated
+at the G-buffer positions. **An analytic check reads each texel's ray origin
+from its G-buffer position and never derives it from the uv mapping.**
+
+**9.9 — the ray bias acts twice: a path skips everything within 2·bias of
+its origin.** `trace_indirect_light` traces from
+`position + ray_dir * bias`, and `ray_hits_triangle` accepts a hit only if
+it lies *farther than the bias* from that already-moved origin
+(`distance > bias`). A surface is invisible to a cone of directions whose
+edge is `cos θ = d / (2·bias)` for a probe `d` behind it. A probe 0.005
+behind an opaque wall with the default bias 0.01 sees a fraction
+`(1 − 0.25) / 2 = 0.375` of the sphere *through* it; at `d ≥ 2·bias`
+nothing gets through. Measured on the GPU: 0.377 against 0.375 (behind a
+wall, emissive floor below), and 0.130 / 0.062 / 0.251 against 0.125 /
+0.0625 / 0.25 for a probe above an emissive plate at `d/bias` = ½, ¼, 1;
+exactly 27 zeros at `d = 2·bias`. In the fixture the probe lattice puts its
+cells 0.01/√2 behind every wall, so 147 of its 406 probes look into the
+room through a wall — up to a third of the sphere each. Godot does the
+same. `probeBiasThroughWall` pins both halves.
+
+**9.10 — of two coplanar faces the front one wins.** `trace_ray` biases a
+front-face hit closer to the ray origin ("so it always wins over the
+back-face": `hit_distance = max(bias, hit_distance − bias)`), because
+meshes with a front and a back face in one plane are common. A closed box
+standing on a floor has its bottom face in the floor's plane, so a ray
+from inside the box going down hits both at the same distance and the
+*floor's* front face is the one taken — it gathers the floor's light. A
+probe inside such a box is not black: the fixture's 16 lattice probes
+inside its two boxes read 0.01–0.09, the shadowed floor under them.
+`probeCoplanarFloor` pins the effect against the bottom's exact solid
+angle (a cap-like pyramid: a fraction 0.347 of the sphere for a 1.4 × 1.4
+square 0.25 below the probe).

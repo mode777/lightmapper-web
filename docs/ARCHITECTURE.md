@@ -1,6 +1,6 @@
 # Architecture
 
-*Last updated: 2026-12-05 (M3 verified on software WebGPU). Keep this document current with reality.*
+*Last updated: 2026-12-06 (M4 verified on software WebGPU). Keep this document current with reality.*
 
 ## 1. Mission & non-goals
 
@@ -63,13 +63,13 @@ Godot 4.5's RD lightmapper for the features that matter on the web.
 | Package | Responsibility | Milestone |
 |---|---|---|
 | `@lightmapper/core` | Scene model, atlas packing, acceleration structure, struct packing, bake driver, GPU resource management | M1–M5 |
-| `@lightmapper/shaders` | WGSL kernels + shared struct declarations; consumed as source strings | M2 ✅ (dilate, raster, unocclude, common/trace includes) → M3 ✅ (primary; params + direct-light includes) → M5 |
+| `@lightmapper/shaders` | WGSL kernels + shared struct declarations; consumed as source strings | M2 ✅ (dilate, raster, unocclude, common/trace includes) → M3 ✅ (primary; params + direct-light includes) → M4 ✅ (secondary, light probes, pack L1; indirect-light include) → M5 |
 | `@lightmapper/unwrap` | watlas wrapper with Godot's chart/pack presets | M1 |
 | `@lightmapper/gbuffer` | Rasterizes albedo/emission-on-UV2 from glTF-ish materials (replaces Godot's `bake_render_uv2`) | M2 ✅ (minimal CPU rasterizer) |
 | `@lightmapper/io` | glTF input, rgbah/PNG/EXR output, Float16 helpers | M6 (input earlier if needed) |
 | `@lightmapper/adapters` | three.js integration helpers | M6 |
 | `tools/wgsl-check` | naga validation of all `.wgsl` (CI gate) | M0 ✅ |
-| `demos/cornell` | The GitHub Pages demo | M0 (shell) ✅ → M6 (bake) |
+| `demos/cornell` | The GitHub Pages demo | M0 (shell) ✅ → stage cards for M2–M4 ✅ → M6 (full bake UI) |
 
 ## 4. Bake pipeline (port of `LightmapperRD::bake`)
 
@@ -83,9 +83,9 @@ Stage-by-stage mapping from Godot's `lightmapper_rd.cpp` to this repo:
 | 3 | G-buffer raster (UV2 space) | `core/src/driver/stages/gbuffer.ts` + `lm_raster.wgsl` | render | ✅ M2 — **split into two passes** (48 B/sample > WebGPU 32 B cap, ADR-0004); wireframe pass replaced by edge-expansion (ADR-0007) |
 | 4 | un-occlude | `lm_unocclude.wgsl` | compute 8×8 | ✅ M2 — **ping-pong** (sampled sources → write-only destinations): read-write rgba32f storage textures are not portable (Dawn rejects them) |
 | 5 | direct light | `lm_primary.wgsl` + `lm_direct_light_inc.wgsl` | compute 8×8 | ✅ M3 — Halton texel AA, Vogel-disk soft shadows, transparency via albedo alpha; SH/`shadowmask` variants as override constants (ADR-0015); one submit per ≤ region-size² block with `await onSubmittedWorkDone()` (ADR-0009); `dest_light` → `lightSource`, `accum_light` → `lightmap` (DESIGN §6); reproduces upstream's defects (playbook §9.1–9.3, ADR-0016); verified analytically against closed-form expectations (9 micro-scenes + fixture regions, 0 mismatches) |
-| 6 | indirect light | `lm_secondary.wgsl` | compute 8×8 | ray-chunked accumulation; env panorama sampled as **rgba16f** (ADR-0006) |
-| 7 | light probes | `lm_light_probes.wgsl` | compute 64×1 | SH L2 accumulation across dispatches |
-| 8 | pack L1 | `lm_pack_l1.wgsl` | compute 8×8 | SH mode only |
+| 6 | indirect light | `lm_secondary.wgsl` + `lm_indirect_light_inc.wgsl` | compute 8×8 | ✅ M4 — one submit per ray chunk (ADR-0009); accumulation **ping-pongs** between two rgba16f textures, parity per slice (ADR-0018); env panorama as **rgba16f** (ADR-0006); SH L1 variant as override constant; reproduces the f16 chunk drift (playbook §9.7) and the double-ray-bias and coplanar-face quirks (§9.9, §9.10); verified analytically (15 light-map checks + fixture, 0 mismatches) |
+| 7 | light probes | `lm_light_probes.wgsl` | compute 64×1 | ✅ M4 — SH L2 accumulation across dispatches in a read-modify-write **storage buffer** (the port's one; 8 storage buffers per stage with the base set), `4 / ray_count` on the final chunk; verified analytically (7 probe checks + the fixture's 406 probes) |
+| 8 | pack L1 | `lm_pack_l1.wgsl` | compute 8×8 | ✅ M4 — SH mode only; into the other light texture (upstream SWAPs); names no pipeline override constant (playbook §5.21); verified by both `shLightmaps` checks |
 | 9 | JNLM denoise | `lm_denoise.wgsl` | compute 8×8 | port verbatim incl. MIT attribution block |
 | 10 | dilate | `lm_dilate.wgsl` ✅ | compute 8×8 | ported (reference kernel) |
 | 11 | seam blend | `lm_blendseams_*.wgsl` | render | line-list + triangle passes, alpha blend on rgbah |
@@ -100,10 +100,15 @@ Stage-by-stage mapping from Godot's `lightmapper_rd.cpp` to this repo:
   device.queue.onSubmittedWorkDone()` instead of blocking (ADR-0009). This
   yields to the event loop, feeds progress callbacks and enables cancellation
   between regions.
-- **Ray chunking.** Secondary/probe passes split ray counts into chunks
-  (Godot default 4 / 64). We keep the defaults and allow raising them on
-  desktop-class adapters (fewer dispatches, same result — accumulation order
-  changes are acceptable and documented).
+- **Ray chunking.** The secondary and probe passes split their ray counts
+  into chunks (Godot defaults 4 and 64 rays per pass) — one submit and one
+  `await` per chunk, where upstream submits and syncs. The lightmap
+  **ping-pongs between `light_accum_tex` and `light_dest_tex`** from chunk
+  to chunk, per atlas slice (ADR-0018); the probes accumulate in a single
+  read-modify-write buffer. Raising `raysPerPass` is allowed but is *not*
+  result-neutral: each lightmap chunk is rounded to f16 on its way into the
+  accumulator and the rounding does not average out (playbook §9.7: +16 f16
+  ulp at 512 rays in 128 chunks, none in a single chunk).
 - **Workers.** The acceleration-structure build is pure CPU (sorts, hashing,
   recursion) and runs in a Web Worker with transferable typed arrays. The bake
   driver stays on the main thread (it is I/O-bound around GPU submissions).
@@ -157,13 +162,23 @@ Stage-by-stage mapping from Godot's `lightmapper_rd.cpp` to this repo:
   (`tools/selfcheck/m3-direct-light.js`: three fixture regions and nine
   micro-scenes, one per code path of `trace_direct_light`, including a
   Monte-Carlo reference for the soft-shadow penumbra; it also fails on any
-  uncaptured GPU error). Both catch silent driver/kernel regressions
-  (WebGPU validation errors never throw). A passing run says the kernels
-  equal the *math* on software WebGPU — not parity with a real GPU or with
-  native Godot, which is what the goldens below are for. The verdict logic
-  is unit-tested (`tools/selfcheck/test_verdict.py`), the M3 harness is
-  executed against a stub bake in the unit tests, and the driver's dispatch
-  loops are tested against a recording fake device.
+  uncaptured GPU error). `--stage m4`: indirect light and probes
+  (`tools/selfcheck/m4-indirect-light.js`, `--scenes-only` for the
+  micro-scenes alone) — on the fixture, bounce light on every lit texel,
+  colour bleeding on the floor and in the probes, and probes outside the
+  closed room no brighter than a rim leak; on 23 micro-scenes, every rule
+  of the shared path loop where it closes to a formula, the f16 ray-chunk
+  accumulation bit for bit, and all four packed SH-lightmap layers. Every
+  micro-scene also bakes its G-buffer, because each reference is evaluated
+  at the texel's *real* ray origin (playbook §9.8). All three catch silent
+  driver/kernel regressions (WebGPU validation errors never throw). A
+  passing run says the kernels equal the *math* on software WebGPU — not
+  parity with a real GPU or with native Godot, which is what the goldens
+  below are for. The verdict logic is unit-tested
+  (`tools/selfcheck/test_verdict.py`), the M3 and M4 harnesses are executed
+  against a stub bake in the unit tests (the M4 one including its fixture
+  part), and the driver's dispatch loops are tested against a recording
+  fake device that also applies WebGPU's pipeline-constant rule.
 - **Golden (optional, on-GPU machines):** stage dumps compared against native
   Godot `DEBUG_TEXTURES` output — methodology in `PORTING_PLAYBOOK.md §7`.
 - The SSH build/verification server available to maintainers has **no usable

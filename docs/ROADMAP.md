@@ -14,7 +14,9 @@ Each milestone ends with something a human can see or a test can prove.*
   the verification box's headless Chrome with *software* WebGPU (SwiftShader)
   and checks the baked atlases against closed-form expectations
   (`--stage m2`: G-buffer vs. fixture geometry; `--stage m3`: direct light
-  vs. the lighting math, nine micro-scenes). Not a CI gate,
+  vs. the lighting math, nine micro-scenes; `--stage m4`: indirect light
+  and probes, the fixture's colour bleeding and 23 micro-scenes). Not a CI
+  gate,
   but run it before asking for visual verification — WebGPU validation
   errors never throw, so a broken stage otherwise looks like an empty bake.
 - **Golden (on-demand):** byte/image comparison against native Godot dumps on
@@ -131,9 +133,9 @@ Everything here is unit-testable without a GPU.
 - [x] Demo upgrade: bake direct-only lightmap of the fixture scene, render
       result in-page (2D view of the atlas slices, live exposure)
 - Notes: the kernel's `USE_SH_LIGHTMAPS` / `USE_SHADOWMASK` variants are
-      compiled in as pipeline override constants (ADR-0015) — naga-validated
-      but not yet executed on a GPU; the driver support (4× accum layers,
-      shadowmask texture) lands with M4/M5. One orchestrator, one entry point per milestone
+      compiled in as pipeline override constants (ADR-0015); the SH variant
+      runs end to end since M4, the shadowmask variant is still compiled
+      only (its driver support lands with M5). One orchestrator, one entry point per milestone
       (`bakeDirectLight`, ADR-0017); the shared per-bake GPU state lives in
       `driver/gpu-bake.ts`. Upstream's binding 1 ("will be unused") is not
       declared, so no `light_dest_tex` exists in the primary pass.
@@ -167,19 +169,69 @@ Everything here is unit-testable without a GPU.
 
 ## M4 — Indirect light + probes — est. 2–4 weeks
 
-- [ ] `lm_secondary.wgsl`: `trace_indirect_light` path loop (Russian
+- [x] `lm_secondary.wgsl`: `trace_indirect_light` path loop (Russian
       roulette, transparency depth juggling, emission gathering, albedo
       throughput), `USE_LIGHT_TEXTURE_FOR_BOUNCES` variant,
-      env-panorama miss color (rgba16f, ADR-0006)
-- [ ] Ray-chunk accumulation across dispatches (accum read-modify-write)
-- [ ] `lm_light_probes.wgsl`: SH L2 accumulation, `4 / ray_count` final-chunk
-      scaling quirk, cross-dispatch buffer accumulation
-- [ ] `lm_pack_l1.wgsl` (SH L0/L1 packing, `×8 + 1e-6` divisor quirk)
-- [ ] Demo upgrade: bounces slider, probes overlay visualization (debug
+      env-panorama miss color (rgba16f, ADR-0006) — the loop is in
+      `lm_indirect_light_inc.wgsl`, shared with the probes kernel
+- [x] Ray-chunk accumulation across dispatches — a **ping-pong between two
+      light textures, parity per atlas slice** (ADR-0018): a read-modify-
+      write rgba16f image is not portable
+- [x] `lm_light_probes.wgsl`: SH L2 accumulation, `4 / ray_count` final-chunk
+      scaling quirk, cross-dispatch accumulation in a read_write storage
+      buffer
+- [x] `lm_pack_l1.wgsl` (SH L0/L1 packing, `×8 + 1e-6` divisor quirk),
+      wired as `bakeDirectionalSH`
+- [x] Demo upgrade: bounces slider, probes overlay visualization (debug
       spheres not required — color pickers on a grid acceptable)
-- **Exit criteria:** Pages demo shows color bleeding / bounce light; probe SH
-  values sane on the fixture scene (spot-check vs hand-computed single-light
-  case).
+- Notes: `bakeIndirectLight(scene, options)` is the entry point (ADR-0017) —
+  G-buffer → primary → secondary → probes → SH pack → readback — returning
+  the lightmap (direct + indirect), the primary pass's two atlases and the
+  probes; `probeIrradianceOverPi` evaluates the latter with Godot's renderer
+  math. With probe generation disabled a bake still carries Godot's 8
+  bounds-endpoint probes after the user's.
+- **Verified** on software WebGPU with `tools/verify-demo-remote.py --stage
+  m4`. On the fixture (1024×512 × 2 slices, 32 rays per texel, one bounce,
+  406 probes × 64 rays): 397,780 lit texels, none NaN/Inf/negative, and
+  every one of them receives bounce light (mean indirect 0.43 / 0.39 /
+  0.32; the ceiling's 61,009 included). The room's own light is warm, so
+  colour bleeding is measured against controls: the floor next to the red
+  wall is 34 % redder than the middle of the floor (r/g 1.50 against 1.12)
+  and next to the green wall 26 % greener (g/r 1.13 against 0.89); the
+  probes' two halves control each other (red side r/g 1.31 against the
+  green side's 0.87; green side g/r 1.15 against 0.76). All 126 probes in
+  the room's air see bounce light (median L0 0.54), the 16 inside the two
+  boxes only the shadowed floor under them (largest coefficient 0.019), and
+  no probe outside the room more than a rim leak (117 clear of it: largest
+  0.023). On 23 micro-scenes (27 bake checks) every rule of the shared path
+  loop matches its closed form with 0 mismatches: the first bounce and
+  emission gathering against Lambert's view factors, the back-face and
+  front-face transparency paths, the panorama mapping with and without
+  rotation, the f16 ray-chunk accumulation bit for bit, all four packed
+  SH-lightmap layers, zero bounces, and the probes — a constant panorama,
+  an emissive cube, a single face, the bounce chain for 0–3 bounces, a
+  transparent shell, the double ray bias behind a wall and a coplanar
+  floor. Two full runs agreed on every reported number.
+- Porting findings worth knowing (playbook §9.6–9.10, kept on purpose —
+  ADR-0016): bilinear lookups at a chart's edge blend with empty texels,
+  so a hit near a rim reads partly transparent; the f16 accumulation across
+  ray chunks drifts by a deterministic number of units (+16 ulp at 512 rays
+  in 128 chunks); the rasterizer snaps vertices to 1/16 pixel on the
+  verification box, which moves a chart corner by up to 1/32 texel; a path
+  skips every surface within 2·bias of its biased origin, so probes just
+  behind a wall look into the room; and of two coplanar faces the front one
+  wins, so a closed box on a floor shows the floor to probes inside it.
+  An analytic check has to know all of them to be worth running.
+- Also fixed on the way, both found by the analytic check on the device:
+  the first ping-pong counted chunks globally and lost every second atlas
+  slice's bounce light (ADR-0018, pinned three ways); and the SH pack pass
+  named a pipeline override its shader never reaches — a silent validation
+  error no unit test could see, so the recording fake device now derives a
+  module's real override interface and applies the same rule.
+- **Exit criteria:** analytic checks pass; humans verify colour bleeding
+  and the probe overlay on the Pages deployment after merge; golden
+  `4_light_secondary_*` / `6_lightprobes.exr` comparison recommended when a
+  GPU machine is available (playbook §7) — probes and lightmap against ours.
 
 ## M5 — Finishing passes — est. 2–3 weeks
 
