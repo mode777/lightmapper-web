@@ -13,20 +13,32 @@ SwiftShader WebGPU via CDP, triggers a milestone stage through the demo's
                          through the page's debug hook, one per code path of
                          `trace_direct_light`
                          (tools/selfcheck/m3-direct-light.js).
+  --stage m4             Indirect light + light probes on the fixture
+                         (bounce light ≥ 0, colour bleeding from the red
+                         and green walls, the probes outside the closed
+                         room exactly black) plus micro-scenes against
+                         closed-form expectations for every rule of the
+                         path loop, for the panorama mapping and for the
+                         SH probes (tools/selfcheck/m4-indirect-light.js).
 
 Why this exists: the project has no GPU in CI (ADR-0011) and WebGPU
 validation errors never throw — invalid pipelines silently produce empty
 bakes. This script catches that class of bug before a human looks at Pages,
-and — for M3 — compares the lighting against closed-form expectations.
+and — for M3/M4 — compares the lighting against closed-form expectations.
 
 Usage (from the repo root, after `npm run build:demo`):
 
-    python3 tools/verify-demo-remote.py [--stage m2|m3] [--screenshot out.png]
+    python3 tools/verify-demo-remote.py [--stage m2|m3|m4] [--screenshot out.png]
     python3 tools/verify-demo-remote.py --url https://mode777.github.io/lightmapper-web/
+    python3 tools/verify-demo-remote.py --stage m4 --scenes-only
 
 The `--url` form skips the upload and checks the *deployed* site instead of a
 local build (run it after the Pages deploy goes green). M3 takes a few minutes
-on software WebGPU (the fixture is ~400k covered texels × 32 shadow rays).
+on software WebGPU (the fixture is ~400k covered texels × 32 shadow rays), M4
+longer (one path per ray on top of the shadow rays). `--scenes-only` (M4)
+skips the fixture bake and runs just the micro-scenes — about a minute, the
+cheap way to probe a kernel path while iterating (the fixture is the
+expensive confirmation).
 
 Environment:
     SSH_HOST, SSH_USER, SSH_PASSWORD   verification box credentials
@@ -68,9 +80,11 @@ FLAGS = [
 ]
 
 # Per stage: the `?autorun` query the demo understands and how long the bake
-# may take on software WebGPU before the run counts as a hang.
-STAGE_QUERY = {"m2": "autorun", "m3": "autorun=m3&quality=low"}
-STAGE_DEADLINE = {"m2": 240, "m3": 1800}
+# may take on software WebGPU before the run counts as a hang. M4 asks for one
+# bounce (32 paths per texel on top of M3's shadow rays; the micro-scenes
+# cover deeper bounce chains far more cheaply than the fixture would).
+STAGE_QUERY = {"m2": "autorun", "m3": "autorun=m3&quality=low", "m4": "autorun=m4&quality=low&bounces=1"}
+STAGE_DEADLINE = {"m2": 240, "m3": 1800, "m4": 2700}
 
 
 def poll_js(stage: str) -> str:
@@ -278,11 +292,16 @@ M2_SELFCHECK_JS = r"""
 })()
 """
 
-# The M3 self-check lives in its own file: it is a sizable program (fixture
-# regions + seven micro-scene builds and their closed-form expectations) that
-# is evaluated with awaitPromise, so it gets its own syntax check (`node
-# --check`) instead of hiding in a Python string.
-M3_SELFCHECK_JS = (Path(__file__).parent / "selfcheck" / "m3-direct-light.js").read_text(encoding="utf-8")
+# The M3 / M4 self-checks live in their own files: each is a sizable program
+# (fixture regions, micro-scene builds and their closed-form expectations)
+# that is evaluated with awaitPromise, so each gets its own syntax check
+# (`node --check`) instead of hiding in a Python string.
+SELFCHECK_FILES = {
+    "m3": Path(__file__).parent / "selfcheck" / "m3-direct-light.js",
+    "m4": Path(__file__).parent / "selfcheck" / "m4-indirect-light.js",
+}
+M3_SELFCHECK_JS = SELFCHECK_FILES["m3"].read_text(encoding="utf-8")
+M4_SELFCHECK_JS = SELFCHECK_FILES["m4"].read_text(encoding="utf-8")
 
 
 # Runs on the box. stdlib only (no pip / websocket-client there).
@@ -390,7 +409,7 @@ def main():
         url = TARGET + ("&" if "?" in TARGET else "?") + QUERY
     else:
         httpd = serve(DOCROOT)
-        url = "http://127.0.0.1:%d/index.html?%s" % (httpd.server_address[1], QUERY)
+        url = "http://127.0.0.1:%d/index.html%s" % (httpd.server_address[1], ("?" + QUERY) if QUERY else "")
     chrome = subprocess.Popen(
         [CHROME, "--headless", "--no-sandbox", "--disable-gpu-sandbox",
          "--user-data-dir=" + profile, "--remote-debugging-port=%d" % cdp,
@@ -427,17 +446,29 @@ def main():
         call("Page.enable")
         call("Page.navigate", {"url": url})
         state = None
-        deadline = time.time() + DEADLINE
-        while time.time() < deadline:
-            res = call("Runtime.evaluate", {"expression": POLL, "returnByValue": True})
-            state = json.loads(res["result"]["value"])
-            text = (state.get("status") or "")
-            if "baked" in text or "failed" in text or "threw" in text:
-                break
-            time.sleep(2)
+        if QUERY:
+            deadline = time.time() + DEADLINE
+            while time.time() < deadline:
+                res = call("Runtime.evaluate", {"expression": POLL, "returnByValue": True})
+                state = json.loads(res["result"]["value"])
+                text = (state.get("status") or "")
+                if "baked" in text or "failed" in text or "threw" in text:
+                    break
+                time.sleep(2)
+        else:
+            # --scenes-only: no autorun bake. Wait for the page's capability
+            # probe (the self-check bakes its micro-scenes on its device).
+            ready = r"(() => /WebGPU is working|not available|no adapter|creation failed/.test(document.getElementById('probe')?.textContent ?? '') )()"
+            deadline = time.time() + 90
+            while time.time() < deadline:
+                res = call("Runtime.evaluate", {"expression": ready, "returnByValue": True})
+                if res.get("result", {}).get("value") is True:
+                    break
+                time.sleep(1)
+            state = {"status": None, "headings": []}
         selfcheck = None
-        if state and "baked" in (state.get("status") or ""):
-            # awaitPromise: the M3 check bakes its micro-scenes inside the page.
+        if (QUERY and state and "baked" in (state.get("status") or "")) or (not QUERY and state is not None):
+            # awaitPromise: the self-check bakes its micro-scenes inside the page.
             res = call("Runtime.evaluate", {"expression": SELFCHECK, "returnByValue": True, "awaitPromise": True},
                        timeout=DEADLINE)
             try:
@@ -662,6 +693,204 @@ def check_m3(selfcheck: dict) -> bool:
     return ok
 
 
+M4_SCENES = (
+    "litWall:singleChunk", "litWall:defaults", "litWall:energyExposure", "litWall:tracedLights",
+    "emissivePanel", "backPane", "frontPane", "envBands:identity", "envBands:halfTurned",
+    "envChunked:low", "envChunked:high", "envChunked:odd", "envSplit",
+    "shLightmaps:up", "shLightmaps:halfTurned", "zeroBounces",
+    "probeUniformEnv", "probeEmissiveCube", "probeSingleFace", "probePlatesChain", "probeTransparentCube",
+    "probeBiasThroughWall", "probeCoplanarFloor",
+)
+# A 16-texel start surface with the harness' chart inset has 13 × 13 interior texels
+# (the SH-lightmap scenes score four packed layers per texel).
+M4_MIN_TEXELS = 150
+# Colour bleeding: a strip of floor (or half the room's probes) must be at
+# least this much redder / greener than its control (the middle of the floor,
+# the other half) — a relative tint, because the room's own light is warm.
+M4_TINT = 1.15
+
+
+def check_m4(selfcheck: dict, scenes_only: bool = False) -> bool:
+    """M4 criteria; prints one line per check. Returns False on any failure."""
+    ok = True
+    TINT = M4_TINT
+    if "error" in selfcheck or not selfcheck:
+        print("self-check:", selfcheck or "missing")
+        return False
+
+    def fail(reason: str) -> None:
+        nonlocal ok
+        ok = False
+        print(f"    ✗ {reason}")
+
+    def show_report(c: dict) -> None:
+        w = c.get("worst")
+        if w:
+            print(f"    first mismatch {json.dumps(w)[:260]}")
+
+    for message in selfcheck.get("gpuErrors") or []:
+        fail(f"uncaptured GPU error during the micro-scene bakes: {message}")
+    if "gpuErrors" not in selfcheck:
+        fail("the page exposed no GPU error listener (demo build without __lightmapperDebug.getDevice)")
+
+    fixture = selfcheck.get("fixture") or {}
+    if "rayCount" not in fixture:
+        if scenes_only:
+            print(f"  fixture: skipped — {fixture.get('skipped', 'missing')} (--scenes-only)")
+        else:
+            print(f"  fixture: {fixture or 'missing'}")
+            ok = False
+    else:
+        slices = fixture["slices"]
+        probes = fixture.get("probes") if isinstance(fixture.get("probes"), dict) else {}
+        print(f"  fixture: atlas {fixture['atlas']} × {slices} slice(s), {fixture['rayCount']} rays/texel, "
+              f"{probes.get('rayCount', '?')} rays/probe, 1 bounce")
+        for s in range(slices):
+            for kind in ("sweepTotal", "sweepDirect"):
+                c = fixture.get(f"{kind}{s}") or {}
+                print(f"    {kind} {s}: {c.get('lit')} lit texels, {c.get('bad')} NaN/Inf/negative")
+                if c.get("bad") or (c.get("lit") or 0) < 100000:
+                    fail(f"{kind} {s}: {c.get('bad')} bad texels, {c.get('lit')} lit (needs 0 bad, ≥ 100000 lit)")
+        ind = fixture.get("indirect") or {}
+        print(f"    indirect light (total − direct): {ind.get('lit')} lit texels, {ind.get('negative')} negative, "
+              f"mean {ind.get('mean')}")
+        if ind.get("negative") or (ind.get("lit") or 0) < 100000:
+            fail(f"indirect light: {ind.get('negative')} negative texels, {ind.get('lit')} lit")
+        titles = {
+            "nearRed": "floor next to the red wall",
+            "centre": "floor in the middle of the room",
+            "nearGreen": "floor next to the green wall",
+            "ceiling": "ceiling, facing the lit floor",
+        }
+        for name, what in titles.items():
+            c = fixture.get(name) or {}
+            print(f"    {name} ({what}): {c.get('texels')} texels, {c.get('dark')} without indirect light, "
+                  f"mean indirect {c.get('meanIndirect')}")
+            if (c.get("texels") or 0) < 1000:
+                fail(f"{name}: only {c.get('texels')} texels (needs ≥ 1000)")
+            if c.get("dark"):
+                fail(f"{name}: {c.get('dark')} lit texels received no bounce light")
+        # Colour bleeding is measured against controls, never as an absolute
+        # tint: this room's own light is warm (a warm lamp, warm-white walls
+        # — the middle of the floor reads r/g 1.12), so "green-tinted" on its
+        # own would be a statement about the lamp. The strip by the red wall
+        # must be redder than the middle of the floor and than the strip by
+        # the green wall; that one greener than both.
+        tints = {}
+        for name, key in (("nearRed", "red"), ("nearGreen", "green"), ("centre", "centre")):
+            mean = (fixture.get(name) or {}).get("meanIndirect") or [0.0, 0.0, 0.0]
+            if mean[0] <= 0 or mean[1] <= 0:
+                fail(f"{name}: no indirect light to compare ({mean})")
+            else:
+                tints[key] = mean[0] / mean[1]  # r/g: > 1 reddish, < 1 greenish
+        if len(tints) == 3:
+            print(f"    colour bleeding on the floor — r/g {tints['red']:.2f} by the red wall, "
+                  f"{tints['centre']:.2f} in the middle, {tints['green']:.2f} by the green wall")
+            if not min(tints["red"] / tints["centre"], tints["red"] / tints["green"]) >= TINT:
+                fail(f"nearRed: no colour bleeding from the red wall — r/g {tints['red']:.2f} against "
+                     f"{tints['centre']:.2f} in the middle and {tints['green']:.2f} by the green wall "
+                     f"(needs {TINT}× redder than both)")
+            # … and "greener than both" is a conjunction of two ≤ tests: the larger ratio must pass.
+            if not max(tints["green"] / tints["centre"], tints["green"] / tints["red"]) <= 1 / TINT:
+                fail(f"nearGreen: no colour bleeding from the green wall — r/g {tints['green']:.2f} against "
+                     f"{tints['centre']:.2f} in the middle and {tints['red']:.2f} by the red wall "
+                     f"(needs {TINT}× greener than both)")
+
+        if "count" not in probes:
+            print(f"    probes: {probes or 'missing'}")
+            ok = False
+        else:
+            median = probes.get("roomMedian") or 0.0
+            print(f"    probes: {probes.get('count')} — {probes.get('inside')} in the room's air (median L0 {median}), "
+                  f"{probes.get('solid')} inside the solid boxes (largest {probes.get('solidLargest')}), "
+                  f"{probes.get('outsideNear')} within twice the ray bias ({probes.get('bias')}) of the room "
+                  f"(largest {probes.get('nearLargest')}), {probes.get('outsideClear')} clear of it "
+                  f"(largest {probes.get('clearLargest')}); {probes.get('insideDark')} of the room's dark, "
+                  f"{probes.get('nonFinite')} non-finite; red side ΣL0 (r, g) = "
+                  f"({probes.get('redSideR')}, {probes.get('redSideG')}), green side (g, r) = "
+                  f"({probes.get('greenSideG')}, {probes.get('greenSideR')})")
+            if (probes.get("count") or 0) < 100:
+                fail(f"probes: only {probes.get('count')} (expected the subdiv-8 lattice, several hundred)")
+            # Nothing outside the room is exactly black (playbook §9.9, §9.6):
+            # a probe within twice the ray bias looks in, and a hit within
+            # half a lightmap texel of a wall's rim reads the empty gutter
+            # beside its chart. A probe clear of the room must still see no
+            # more than that faint rim leak: a fifth of the room's median.
+            if probes.get("clearLargest", 0) > 0.2 * median:
+                fail(f"probes: a probe clear of the room reaches {probes.get('clearLargest')} — more than a rim "
+                     f"leak (a fifth of the room's median L0, {median}): light is getting through the walls")
+            # The boxes show the floor under them, which is in their shadow: dim.
+            if probes.get("solidLargest", 0) > median:
+                fail(f"probes: a probe inside a solid box is as bright as the room's median "
+                     f"({probes.get('solidLargest')} vs {median})")
+            if (probes.get("outsideClear") or 0) < 50:
+                fail(f"probes: only {probes.get('outsideClear')} clear of the room (the subdiv-8 lattice has 117)")
+            if (probes.get("inside") or 0) < 100:
+                fail(f"probes: only {probes.get('inside')} in the room's air (the subdiv-8 lattice has 126)")
+            if probes.get("insideDark"):
+                fail(f"probes: {probes.get('insideDark')} probes inside the room see no light (L0 ≤ 0)")
+            if probes.get("nonFinite"):
+                fail(f"probes: {probes.get('nonFinite')} probes with non-finite coefficients")
+            # The probes control each other: two halves of one room that differ
+            # only in the colour of the wall beside them.
+            red_r, red_g = probes.get("redSideR", 0), probes.get("redSideG", 0)
+            green_g, green_r = probes.get("greenSideG", 0), probes.get("greenSideR", 0)
+            if min(red_r, red_g, green_g, green_r) <= 0:
+                fail("probes: a side of the room sums to no L0 — nothing to compare")
+            else:
+                print(f"    colour bleeding in the probes — r/g {red_r / red_g:.2f} on the red side, "
+                      f"{green_r / green_g:.2f} on the green side")
+                if not red_r / red_g >= TINT * green_r / green_g:
+                    fail(f"probes: the red side of the room is not {TINT}× redder than the green side "
+                         f"(r/g {red_r / red_g:.2f} vs {green_r / green_g:.2f})")
+                if not green_g / green_r >= TINT * red_g / red_r:
+                    fail(f"probes: the green side of the room is not {TINT}× greener than the red side "
+                         f"(g/r {green_g / green_r:.2f} vs {red_g / red_r:.2f})")
+
+    scenes = selfcheck.get("scenes") or {}
+    print(f"  micro-scenes ({len(scenes)}):")
+    for name in M4_SCENES:
+        if name not in scenes:
+            fail(f"{name}: the self-check did not report this scene")
+    for name, sc in scenes.items():
+        if sc.get("error"):
+            print(f"    {name}: FAILED — {sc['error']}")
+            ok = False
+            continue
+        if "bakes" in sc:
+            print(f"    {name}: {sc.get('note')}")
+            for bake, c in (sc.get("bakes") or {}).items():
+                if "checked" not in c:
+                    print(f"      {bake}: FAILED — {c.get('error', c)}")
+                    ok = False
+                    continue
+                extra = f", face solid angle {c['solidAngle']}" if "solidAngle" in c else ""
+                print(f"      {bake}: 9 SH coefficients, mismatches {c.get('mismatches')}, mean z {c.get('zMean')}, "
+                      f"max |z| {c.get('maxAbsZ')}{extra}")
+                if not c.get("ok"):
+                    fail(f"{name}/{bake}: the probe coefficients disagree with the expectation")
+                    show_report(c)
+        elif "lightmap" in sc:
+            c = sc["lightmap"]
+            print(f"    {name}: {sc.get('note')}")
+            print(f"      atlas {sc.get('atlas')}, {sc.get('rayCount')} rays — checked {c.get('checked')} texels, "
+                  f"mismatches {c.get('mismatches')}, mean z {c.get('zMean')}, max |z| {c.get('maxAbsZ')}; "
+                  f"mean got {c.get('meanGot')} vs expected {c.get('meanWant')} (max rel {c.get('maxRelMean')})")
+            if not sc.get("ok"):
+                fail(f"{name}: the kernel disagrees with the closed-form expectation")
+                show_report(c)
+            if (c.get("checked") or 0) < M4_MIN_TEXELS:
+                fail(f"{name}: only {c.get('checked')} texels checked (needs ≥ {M4_MIN_TEXELS})")
+        else:
+            print(f"    {name}: lightmap == direct light on {sc.get('lit')} lit texels ({sc.get('unequalLit')} differ)")
+            if not sc.get("ok"):
+                fail(f"{name}: with 0 bounces the lightmap must equal the direct light ({sc.get('unequalLit')} "
+                     f"of {sc.get('lit')} lit texels differ)")
+    print(f"  reference constants: ḡ = {selfcheck.get('gbar')} (keep-going escape), "
+          f"p(right) = {selfcheck.get('pRight')} (tilted panorama split)")
+    return ok
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--stage", choices=sorted(STAGE_QUERY), default="m2",
@@ -669,8 +898,12 @@ def main():
     parser.add_argument("--screenshot", default=None, help="download the page screenshot to this path")
     parser.add_argument("--url", default=None,
                         help="check the deployed site at this URL instead of a local build")
+    parser.add_argument("--scenes-only", action="store_true",
+                        help="with --stage m4: skip the fixture bake, run only the micro-scenes (about a minute)")
     args = parser.parse_args()
     stage = args.stage
+    if args.scenes_only and stage != "m4":
+        sys.exit("--scenes-only applies to --stage m4 only")
 
     for var in ("SSH_HOST", "SSH_USER", "SSH_PASSWORD"):
         if var not in os.environ:
@@ -709,8 +942,9 @@ def main():
 
         chrome = os.environ.get("CHROME_SHELL_PATH", DEFAULT_CHROME)
         shot_remote = "/tmp/lightmapper-verify.png" if args.screenshot else ""
-        deadline = STAGE_DEADLINE[stage]
-        selfcheck_js = M2_SELFCHECK_JS if stage == "m2" else M3_SELFCHECK_JS
+        scenes_only = stage == "m4" and args.scenes_only
+        deadline = 1200 if scenes_only else STAGE_DEADLINE[stage]
+        selfcheck_js = M2_SELFCHECK_JS if stage == "m2" else M3_SELFCHECK_JS if stage == "m3" else M4_SELFCHECK_JS
         out, err = rrun(
             ssh,
             # The driver serves the build itself (in-process, ephemeral port)
@@ -723,7 +957,7 @@ def main():
                 k=base64.b64encode(selfcheck_js.encode()).decode(),
                 root=f"{remote_dir}/docroot",
                 u=args.url.rstrip("/") + "/" if args.url else "",
-                q=STAGE_QUERY[stage],
+                q="" if scenes_only else STAGE_QUERY[stage],  # empty: no autorun bake
                 t=deadline,
             ),
             timeout=2 * deadline + 220,
@@ -753,19 +987,25 @@ def main():
     for h in state.get("headings") or []:
         print(" ", h)
 
-    ok = "baked" in status and bool(state.get("headings"))
-    for heading in state.get("headings") or []:
-        try:
-            coverage = float(heading.split("coverage ")[1].split("%")[0])
-        except (IndexError, ValueError):
+    if scenes_only:
+        status = "(skipped: --scenes-only)"
+    else:
+        ok = "baked" in status and bool(state.get("headings"))
+        slice_headings = [h for h in state.get("headings") or [] if h.startswith("Atlas slice")]
+        for heading in slice_headings:
             try:
-                coverage = float(heading.split("lit ")[1].split("%")[0])
+                coverage = float(heading.split("coverage ")[1].split("%")[0])
             except (IndexError, ValueError):
-                coverage = 0.0
-        if coverage <= 0.0:
+                try:
+                    coverage = float(heading.split("lit ")[1].split("%")[0])
+                except (IndexError, ValueError):
+                    coverage = 0.0
+            if coverage <= 0.0:
+                ok = False
+        if not slice_headings:
             ok = False
-    if not ok:
-        sys.exit("FAIL: no geometry in the baked atlases (see status above)")
+        if not ok:
+            sys.exit("FAIL: no geometry in the baked atlases (see status above)")
 
     # Analytic content check.
     selfcheck = state.get("selfcheck") or {}
@@ -774,13 +1014,26 @@ def main():
             sys.exit("FAIL: baked G-buffer content deviates from the fixture geometry")
         print("PASS: raster coverage + exact wall positions/normals, edge-expansion ring, "
               "and un-occlusion (trace_ray) all match the fixture analytically")
-    else:
+    elif stage == "m3":
         if not check_m3(selfcheck):
             sys.exit("FAIL: direct light deviates from the closed-form expectations")
         print("PASS: direct light matches closed-form expectations on the fixture (omni attenuation law "
               "on the ceiling and front wall, box umbra, no NaNs) and on 9 micro-scenes (directional, hard "
               "shadow, spot cone, range cut-off, transparency, light masks, soft-shadow penumbra, and the "
               "up/down-facing shadow asymmetry pinned as an upstream quirk)")
+    else:
+        if not check_m4(selfcheck, scenes_only):
+            sys.exit("FAIL: indirect light or light probes deviate from the closed-form expectations")
+        print("PASS: indirect light and light probes match closed-form expectations"
+              + ("" if scenes_only else " on the fixture (bounce light on every lit texel, colour bleeding "
+                 "from the red and green walls, no more than a rim leak outside the closed room)")
+              + " and on 23 micro-scenes (27 bake checks): first bounce from a lit wall (one ray chunk, Godot's 128, "
+              "bounce energy × exposure, lights traced instead of read), emission gathering, the back-face "
+              "and front-face transparency paths, panorama mapping with and without rotation, the f16 "
+              "ray-chunk accumulation bit for bit (8, 128 and a short 11th chunk), all four packed layers "
+              "of the SH lightmaps, zero bounces, and the SH probes: constant panorama, emissive cube, a "
+              "single face, the bounce chain for 0–3 bounces, a transparent shell, a probe behind a wall "
+              "(the ray-bias cone, and exactly black beyond it) and a probe over a coplanar face)")
 
 
 if __name__ == "__main__":
