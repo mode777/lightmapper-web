@@ -231,10 +231,12 @@ Everything here is unit-testable without a GPU.
   named a pipeline override its shader never reaches — a silent validation
   error no unit test could see, so the recording fake device now derives a
   module's real override interface and applies the same rule.
-- **Exit criteria:** analytic checks pass; humans verify colour bleeding
-  and the probe overlay on the Pages deployment after merge; golden
-  `4_light_secondary_*` / `6_lightprobes.exr` comparison recommended when a
-  GPU machine is available (playbook §7) — probes and lightmap against ours.
+- **Exit criteria: met** (2026-12-06) — the analytic checks pass on the
+  deployed build, and bounce light, colour bleeding and the probe overlay
+  were verified by a human on the Pages deployment. Optional, and still
+  open: a golden `4_light_secondary_*` / `6_lightprobes.exr` comparison
+  when a GPU machine is available (playbook §7) — probes and lightmap
+  against ours.
 
 ## M5 — Finishing passes — est. 2–3 weeks
 
