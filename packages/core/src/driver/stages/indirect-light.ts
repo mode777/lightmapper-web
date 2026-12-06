@@ -28,9 +28,19 @@
  *    only — Dawn rejects rgba16float ReadWrite — so the kernel reads one
  *    texture and writes the other of a pair: light_accum_tex (holding the
  *    direct lightmap) and light_dest_tex (upstream's binding 0, commented
- *    "Unused"). This loop alternates them per chunk; chunk k reads what
- *    chunk k−1 wrote. The f16 texel arithmetic is the same as the
- *    read-modify-write — only which texture holds the running sum differs.
+ *    "Unused"). Per slice, the running sum starts in light_accum_tex and
+ *    each chunk reads the texture that holds it and writes the other. The
+ *    f16 texel arithmetic is the same as the read-modify-write — only which
+ *    texture holds the running sum differs.
+ *
+ *    The parity is PER SLICE, and it has to be: a chunk rewrites only its
+ *    own slice's texels. Counting chunks across slices (the first version
+ *    of this loop did) makes the second slice's first chunk read a texture
+ *    that is still empty where it looks — its sum is lost, alpha 0 — and
+ *    the readback then comes from the texture where the first slice's
+ *    light was never written. Upstream's single read-modify-write texture
+ *    has no such coupling; `secondaryChunkParity` and the two-slice test
+ *    in test/m4-driver.test.ts pin it.
  *  - ADR-0006: the panorama is rgba16float — rgba32float (Godot's format)
  *    only where the device has `float32-filterable`. Without a panorama,
  *    Godot binds an 8×8 black image; here an 8×8 texture straight from
@@ -127,6 +137,49 @@ export function planIndirectLightDispatches(
     }
   }
   return dispatches;
+}
+
+/**
+ * Per slice, whether the secondary pass leaves the running sum in the
+ * ping-pong DESTINATION (light_dest_tex) rather than where it started
+ * (light_accum_tex): odd chunk count → `true`. A slice's chunk count is
+ * its entries in the dispatch plan (Godot: x_regions · y_regions ·
+ * ray_iterations, the same for every slice).
+ */
+export function secondaryChunkParity(dispatches: readonly IndirectLightDispatch[], atlasSlices: number): boolean[] {
+  const counts = new Array<number>(atlasSlices).fill(0);
+  for (const dispatch of dispatches) {
+    counts[dispatch.atlasSlice]!++;
+  }
+  return counts.map((count) => count % 2 === 1);
+}
+
+/**
+ * Gather slices whose running sum ended in the destination back into the
+ * accumulator, so that ONE texture holds the lightmap of every slice — the
+ * invariant upstream has after its pass (and after every SWAP): later
+ * stages read light_accum_tex and ping-pong against light_accum_tex2.
+ * Only needed when the slices disagree, which Godot's uniform loop never
+ * produces; kept for plans that do.
+ */
+export async function gatherLiveSlices(
+  device: GPUDevice,
+  accumPair: readonly [GPUTexture, GPUTexture],
+  endsInDest: readonly boolean[],
+  size: { width: number; height: number },
+): Promise<void> {
+  const [accum, dest] = accumPair;
+  const encoder = device.createCommandEncoder({ label: 'lm_secondary-gather' });
+  for (let slice = 0; slice < endsInDest.length; slice++) {
+    if (!endsInDest[slice]) continue;
+    encoder.copyTextureToTexture(
+      { texture: dest, origin: { x: 0, y: 0, z: slice } },
+      { texture: accum, origin: { x: 0, y: 0, z: slice } },
+      { width: size.width, height: size.height, depthOrArrayLayers: 1 },
+    );
+  }
+  device.queue.submit([encoder.finish()]);
+  await device.queue.onSubmittedWorkDone();
 }
 
 /**
@@ -355,6 +408,7 @@ export function runIndirectLightStage(gpu: GpuBake, options: IndirectLightStageO
 
 async function indirectLightStageBody(gpu: GpuBake, options: IndirectLightStageOptions): Promise<IndirectLightStageOutputs> {
   const { device } = gpu;
+  const [width, height] = gpu.atlasSize;
   const slices = gpu.atlasSlices;
 
   /* --- SECONDARY uniform set (set 1) + pipeline ------------------------ */
@@ -418,9 +472,17 @@ async function indirectLightStageBody(gpu: GpuBake, options: IndirectLightStageO
     options.raysPerPass,
   );
   const total = dispatches.length;
+  const endsInDest = secondaryChunkParity(dispatches, slices);
+
+  // Per slice, chunk 1 reads light_accum (the direct lightmap) and writes
+  // light_dest; the next one swaps. Every slice counts its own chunks, in
+  // whatever order the plan lists them (Godot's: slices outer) — the same
+  // count `endsInDest` is derived from.
+  const chunkInSlice = new Array<number>(slices).fill(0);
 
   for (let count = 1; count <= total; count++) {
     const { region, params } = dispatches[count - 1]!;
+    const chunk = ++chunkInSlice[params.atlasSlice]!;
     const pBytes = new ArrayBuffer(STRUCT_SIZES.params);
     writeParams(new DataView(pBytes), 0, params);
 
@@ -430,9 +492,7 @@ async function indirectLightStageBody(gpu: GpuBake, options: IndirectLightStageO
     const pass = encoder.beginComputePass({ label: 'lm_secondary' });
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, gpu.baseBindGroup);
-    // The ping-pong follows the GLOBAL chunk index, so the first chunk of
-    // a region reads the previous region's last result.
-    pass.setBindGroup(1, count % 2 === 1 ? forward : backward);
+    pass.setBindGroup(1, chunk % 2 === 1 ? forward : backward);
     pass.setBindGroup(2, gpu.paramsBindGroup, [gpu.ring.next(pBytes)]);
     pass.dispatchWorkgroups(region.groupsX, region.groupsY);
     pass.end();
@@ -444,8 +504,17 @@ async function indirectLightStageBody(gpu: GpuBake, options: IndirectLightStageO
     options.onDispatch(count, total);
   }
 
-  // An odd number of chunks leaves the running sum in light_dest.
-  const accum = total % 2 === 1 ? accumB : accumA;
-  const stale = total % 2 === 1 ? accumA : accumB;
+  // Where the running sum ended. Godot's loop gives every slice the same
+  // chunk count, so they agree; should a plan ever disagree, gather the
+  // odd ones so that one texture holds the whole lightmap.
+  const someInDest = endsInDest.some((inDest) => inDest);
+  const someInAccum = endsInDest.some((inDest) => !inDest);
+  if (someInDest && someInAccum) {
+    await gatherLiveSlices(device, options.accumPair, endsInDest, { width, height });
+    return { accum: accumA, stale: accumB, dispatches: total };
+  }
+  // An odd chunk count per slice leaves every slice's sum in light_dest.
+  const accum = someInDest ? accumB : accumA;
+  const stale = someInDest ? accumA : accumB;
   return { accum, stale, dispatches: total };
 }

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  BakeScene,
   DEFAULT_RAYS_PER_PASS,
   DEFAULT_RAYS_PER_PROBE_PASS,
   ENVIRONMENT_FALLBACK_SIZE,
@@ -14,6 +15,7 @@ import {
   decodeProbeSh,
   environmentTextureFormat,
   f16ToF32,
+  gatherLiveSlices,
   indirectLightProgress,
   lightProbesProgress,
   packEnvironmentRgba16F,
@@ -28,6 +30,7 @@ import {
   runIndirectLightStage,
   runLightProbesStage,
   runPackL1Stage,
+  secondaryChunkParity,
   writeParams,
   type GpuBake,
   type GpuBakeParameters,
@@ -143,6 +146,22 @@ describe('indirect-light planning (LightmapperRD::bake arithmetic, no device)', 
     expect(lightProbesProgress(0, 4)).toEqual({ fraction: 0.7, message: 'Integrating light probes 0%' });
     expect(lightProbesProgress(3, 4).fraction).toBeCloseTo(0.775, 12);
     expect(lightProbesProgress(3, 4).message).toBe('Integrating light probes 75%');
+  });
+
+  it('secondaryChunkParity: per SLICE — a slice’s sum ends in the destination iff it saw an odd number of chunks', () => {
+    const regions = planRegions([64, 300], 512); // two regions (300 high)
+    // 2 slices × 2 regions × 3 chunks (10 rays in chunks of 4).
+    expect(secondaryChunkParity(planIndirectLightDispatches(2, regions, 10, 8, 4), 2)).toEqual([true, true]);
+    expect(secondaryChunkParity(planIndirectLightDispatches(2, regions, 8, 8, 4), 2)).toEqual([false, false]);
+    expect(secondaryChunkParity(planIndirectLightDispatches(3, planRegions([64, 32], 64), 10, 8, 4), 3)).toEqual([true, true, true]);
+    expect(secondaryChunkParity(planIndirectLightDispatches(3, planRegions([64, 32], 64), 32, 8, 4), 3)).toEqual([false, false, false]);
+    // A plan whose slices disagree is reported as such (the stage then
+    // gathers); Godot’s loop gives every slice the same chunk count.
+    const mixed = [
+      ...planIndirectLightDispatches(1, regions, 10, 8, 4),
+      ...planIndirectLightDispatches(1, regions, 8, 8, 4).map((d) => ({ ...d, atlasSlice: 1, params: { ...d.params, atlasSlice: 1 } })),
+    ];
+    expect(secondaryChunkParity(mixed, 2)).toEqual([true, false]);
   });
 
   it('planLightProbeDispatches / planPackL1Dispatches write the fields their kernels read', () => {
@@ -346,9 +365,9 @@ interface SecondaryFixture {
   environment: ReturnType<typeof createEnvironmentTexture>;
 }
 
-function secondaryFixture(): SecondaryFixture {
+function secondaryFixture(slices = 1): SecondaryFixture {
   const recorder = recordingDevice();
-  const { gpu, registry } = fakeGpuBake(recorder, ATLAS, 1);
+  const { gpu, registry } = fakeGpuBake(recorder, ATLAS, slices);
   return {
     recorder,
     gpu,
@@ -424,19 +443,51 @@ describe('runIndirectLightStage — ray-chunked ping-pong accumulation', () => {
     expect(f.recorder.scopeDepth()).toBe(0);
   });
 
-  it('ping-pongs between the two accumulators: chunk k reads what chunk k−1 wrote', async () => {
-    const f = secondaryFixture();
-    // 10 rays → 3 chunks (odd): the running sum ends in light_dest.
-    const odd = await runSecondary(f);
+  it('ping-pongs PER SLICE: each slice’s chunk k reads what its chunk k−1 wrote, starting from the direct lightmap', async () => {
+    const f = secondaryFixture(2); // TWO slices
+    const group1 = () => f.recorder.log.filter(isBind).filter((e) => e.group === 1 && e.pass === 'compute');
+
+    // 10 rays → 3 chunks per slice, two slices: 6 dispatches. The parity
+    // runs PER SLICE — forward, backward, forward, then forward again for
+    // the next slice, whose texels the first slice's chunks never wrote.
+    const progress: Array<[number, number]> = [];
+    const odd = await runSecondary(f, {
+      onDispatch: (count, total) => progress.push([count, total]),
+    });
+    expect(trace(f.recorder)).toEqual(Array.from({ length: 6 }, () => CHUNK_TRACE).flat());
+    expect(progress).toEqual([
+      [1, 6],
+      [2, 6],
+      [3, 6],
+      [4, 6],
+      [5, 6],
+      [6, 6],
+    ]);
+    expect(odd.dispatches).toBe(6);
+    const binds = group1();
+    const forward = binds[0]!.bindGroup;
+    const backward = binds[1]!.bindGroup;
+    expect(new Set(binds.map((b) => b.bindGroup))).toEqual(new Set([forward, backward]));
+    expect(binds.map((b) => (b.bindGroup === forward ? 'F' : 'B'))).toEqual(['F', 'B', 'F', 'F', 'B', 'F']);
+    // An odd chunk count per slice leaves EVERY slice’s sum in light_dest.
     expect(odd.accum).toBe(f.lightDest);
     expect(odd.stale).toBe(f.lightAccum);
+    // Godot’s loop order: slice 0’s chunks, then slice 1’s.
+    expect(f.recorder.log.filter((e) => e.t === 'dispatch').map((d) => (d.t === 'dispatch' ? d.encoder : ''))).toEqual([
+      'lm_secondary-s0-0-0-r0',
+      'lm_secondary-s0-0-0-r4',
+      'lm_secondary-s0-0-0-r8',
+      'lm_secondary-s1-0-0-r0',
+      'lm_secondary-s1-0-0-r4',
+      'lm_secondary-s1-0-0-r8',
+    ]);
 
-    // The two kernel-I/O sets: forward reads accum → writes dest, backward the reverse.
+    // The two kernel-I/O sets: forward reads accum (the direct lightmap) →
+    // writes dest, backward the reverse; the rest is shared.
     expect(entryTexture(f.recorder, 'lm_secondary-io', 0, 4)).toBe(f.lightAccum);
     expect(entryTexture(f.recorder, 'lm_secondary-io', 0, 0)).toBe(f.lightDest);
     expect(entryTexture(f.recorder, 'lm_secondary-io', 1, 4)).toBe(f.lightDest);
     expect(entryTexture(f.recorder, 'lm_secondary-io', 1, 0)).toBe(f.lightAccum);
-    // The shared inputs are the same textures in both.
     for (const index of [0, 1]) {
       expect(entryTexture(f.recorder, 'lm_secondary-io', index, 1)).toBe(f.lightSource);
       expect(entryTexture(f.recorder, 'lm_secondary-io', index, 2)).toBe(f.position);
@@ -445,16 +496,29 @@ describe('runIndirectLightStage — ray-chunked ping-pong accumulation', () => {
         .resource as unknown as { texture: FakeTexture };
       expect(environment.texture).toBe(f.environment.texture);
     }
-    // … and they alternate with the GLOBAL chunk index: forward, backward, forward.
-    const group1 = f.recorder.log.filter(isBind).filter((e) => e.group === 1 && e.pass === 'compute');
-    expect(new Set(group1.map((b) => (b.t === 'bind' ? b.bindGroup : null))).size).toBe(2);
-    expect(group1[0]!.bindGroup).toBe(group1[2]!.bindGroup);
-    expect(group1[0]!.bindGroup).not.toBe(group1[1]!.bindGroup);
 
-    // An even number of chunks leaves it in light_accum.
+    // An even number of chunks per slice leaves them all in light_accum.
     const even = await runSecondary(f, { rayCount: 8 });
     expect(even.accum).toBe(f.lightAccum);
     expect(even.stale).toBe(f.lightDest);
+  });
+
+  it('gatherLiveSlices copies exactly the slices whose sum ended in the destination back into the accumulator', async () => {
+    const recorder = recordingDevice();
+    const accum = fakeTexture(recorder, 'light-accum', 'rgba16float', 3);
+    const dest = fakeTexture(recorder, 'light-dest', 'rgba16float', 3);
+    const pair = [accum as unknown as GPUTexture, dest as unknown as GPUTexture] as const;
+    await gatherLiveSlices(recorder.device, pair, [false, true, true], { width: 64, height: 32 });
+    const copies = recorder.log.filter((e) => e.t === 'copyTexture');
+    expect(copies).toHaveLength(2);
+    for (const copy of copies) {
+      expect(copy.t === 'copyTexture' && [copy.from, copy.to, copy.encoder]).toEqual([dest, accum, 'lm_secondary-gather']);
+    }
+    expect(trace(recorder)).toEqual(['copyTexture', 'copyTexture', 'submit', 'workDone']);
+    // Nothing to gather: an empty command buffer, still one submit.
+    const idle = recordingDevice();
+    await gatherLiveSlices(idle.device, pair, [false, false, false], { width: 64, height: 32 });
+    expect(trace(idle)).toEqual(['submit', 'workDone']);
   });
 
   it('builds the secondary pipeline exactly as the kernel contract says (DESIGN §5, ADR-0015)', async () => {
@@ -813,6 +877,77 @@ describe('bakeIndirectLight — G-buffer → primary → secondary → probes, r
       expect(recorder.objects.every((o) => o.destroyed === 1)).toBe(true);
       expect(recorder.deviceDestroyed()).toBe(0); // a caller's device is never touched
       expect(result.probes!.sh9.length).toBe(8 * 27); // readbacks stay valid
+    });
+  });
+
+  it('two atlas slices: every slice keeps its bounce light (the ping-pong parity is per slice)', async () => {
+    // Three meshes of two lightmap sizes pack into two atlas slices. With
+    // one ray chunk per slice the running sum of EACH ends in light_dest —
+    // a global chunk count would leave slice 1 reading an empty texture and
+    // return the lightmap from the texture slice 0's light was written away
+    // from (the first version of the stage did exactly that; every texel of
+    // a two-slice scene came back 0 or lost its bounce light).
+    const threeQuads = (): BakeScene => {
+      const scene = new BakeScene();
+      for (const [x, hint] of [
+        [0, [16, 16]],
+        [3, [32, 32]],
+        [7, [32, 32]],
+      ] as const) {
+        scene.addMesh({
+          positions: new Float32Array([x, 0, 0, x + 1, 0, 0, x, 1, 0, x + 1, 1, 0]),
+          indices: new Uint32Array([0, 2, 1, 1, 2, 3]),
+          uv2: new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]),
+          lightmapSizeHint: [...hint],
+        });
+      }
+      return scene;
+    };
+    const readbackSources = (recorder: FakeGpuRecorder): string[] =>
+      recorder.log
+        .filter((e) => e.t === 'copy')
+        .map((e) => ((e as { texture?: FakeTexture }).texture?.descriptor as { label?: string }).label ?? '?');
+
+    await withFakeAccelWorker(async () => {
+      const recorder = recordingDevice();
+      const result = await bakeIndirectLight(threeQuads(), { device: recorder.device, quality: 'low', raysPerPass: 32, regionSize: 4096 });
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(result.atlasSlices).toBe(2);
+      // slice 0: 1 chunk, slice 1: 1 chunk (odd each) → both sums in light_dest …
+      expect(recorder.log.filter((e) => e.t === 'dispatch' && e.encoder?.startsWith('lm_secondary-')).map((d) => (d.t === 'dispatch' ? d.encoder : ''))).toEqual([
+        'lm_secondary-s0-0-0-r0',
+        'lm_secondary-s1-0-0-r0',
+      ]);
+      // … so the final lightmap is read from light_dest. (The first four
+      // copies are the primary stage's readbacks, light_source and accum
+      // per slice.)
+      expect(readbackSources(recorder)).toEqual([
+        'lightmapper-light-source',
+        'lightmapper-light-source',
+        'lightmapper-light-accum',
+        'lightmapper-light-accum',
+        'lightmapper-light-dest',
+        'lightmapper-light-dest',
+      ]);
+      expect(result.lightmap).toHaveLength(2);
+      result.destroy();
+    });
+
+    await withFakeAccelWorker(async () => {
+      const recorder = recordingDevice();
+      // Two chunks per slice (even) → both sums end in light_accum again.
+      const result = await bakeIndirectLight(threeQuads(), { device: recorder.device, quality: 'low', raysPerPass: 16, regionSize: 4096 });
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(recorder.log.filter((e) => e.t === 'dispatch' && e.encoder?.startsWith('lm_secondary-')).map((d) => (d.t === 'dispatch' ? d.encoder : ''))).toEqual([
+        'lm_secondary-s0-0-0-r0',
+        'lm_secondary-s0-0-0-r16',
+        'lm_secondary-s1-0-0-r0',
+        'lm_secondary-s1-0-0-r16',
+      ]);
+      expect(readbackSources(recorder).slice(4)).toEqual(['lightmapper-light-accum', 'lightmapper-light-accum']);
+      result.destroy();
     });
   });
 

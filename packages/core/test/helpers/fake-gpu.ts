@@ -51,7 +51,8 @@ export type FakeLogEntry =
   | { t: 'bind'; pass: 'compute' | 'render'; group: number; dynamic: number | undefined; /** The bind group object handed to setBindGroup. */ bindGroup: unknown }
   | { t: 'dispatch'; encoder: string | undefined; x: number; y: number }
   | { t: 'draw'; count: number }
-  | { t: 'copy' } // readback copyTextureToBuffer
+  | { t: 'copy'; texture: unknown } // readback copyTextureToBuffer
+  | { t: 'copyTexture'; encoder: string | undefined; from: unknown; to: unknown } // copyTextureToTexture (layer gather)
   | { t: 'copyBuffer'; encoder: string | undefined; /** Bytes requested by copyBufferToBuffer. */ size: number }
   | { t: 'externalCopy'; /** Bytes of the destination texture. */ label: unknown } // queue.copyExternalImageToTexture (environment ImageBitmap)
   | { t: 'submit'; encoder: string | undefined }
@@ -197,7 +198,9 @@ export function recordingDevice(): FakeGpuRecorder {
       return {
         beginComputePass: () => makePass('compute', encoderLabel),
         beginRenderPass: () => makePass('render', encoderLabel),
-        copyTextureToBuffer: () => log.push({ t: 'copy' }),
+        copyTextureToBuffer: (from: { texture?: unknown } | undefined) => log.push({ t: 'copy', texture: from?.texture }),
+        copyTextureToTexture: (from: { texture?: unknown } | undefined, to: { texture?: unknown } | undefined) =>
+          log.push({ t: 'copyTexture', encoder: encoderLabel, from: from?.texture, to: to?.texture }),
         copyBufferToBuffer: (_src: unknown, _srcOffset: number, _dst: unknown, _dstOffset: number, size: number) =>
           log.push({ t: 'copyBuffer', encoder: encoderLabel, size }),
         finish: () => ({ encoder: encoderLabel }),
