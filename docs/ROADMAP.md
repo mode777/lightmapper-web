@@ -211,7 +211,10 @@ Everything here is unit-testable without a GPU.
   SH-lightmap layers, zero bounces, and the probes — a constant panorama,
   an emissive cube, a single face, the bounce chain for 0–3 bounces, a
   transparent shell, the double ray bias behind a wall and a coplanar
-  floor. Two full runs agreed on every reported number.
+  floor. Two full runs agreed on every reported number — and so did a third
+  against the deployed Pages site: `--stage m4 --url
+  https://mode777.github.io/lightmapper-web/` passes with the same numbers
+  (2026-12-06), as do `--stage m2` and `--stage m3` on that build.
 - Porting findings worth knowing (playbook §9.6–9.10, kept on purpose —
   ADR-0016): bilinear lookups at a chart's edge blend with empty texels,
   so a hit near a rim reads partly transparent; the f16 accumulation across
