@@ -104,6 +104,77 @@ export interface FakeGpuRecorder {
 }
 
 /**
+ * The overridable constants in the *interface* of a WGSL module for
+ * `entryPoint`: those that a function reachable from the entry point uses.
+ *
+ * WebGPU drops an `override` that nothing reachable uses from the module's
+ * interface, and a pipeline naming a constant outside the interface is
+ * INVALID — silently: nothing throws, the dispatches simply never run. Dawn
+ * only reports `Pipeline overridable constant "x" not found in [ShaderModule
+ * …]` to the error scope. The SH-lightmap path's pack pass shipped with
+ * exactly that fault, and every test against this fake passed: nothing here
+ * looked at the shader. This is the missing rule, by a textual pass over the
+ * resolved source (the repo's WGSL puts one top-level declaration per block).
+ *
+ * Limits, on purpose: a function parameter that shadows a global reads as a
+ * use, and a multi-line initializer is not followed — both err towards
+ * "in the interface", i.e. towards not reporting.
+ */
+export function shaderInterfaceOverrides(code: string, entryPoint = 'main'): Set<string> {
+  const source = code.replace(/\/\/[^\n]*/g, ''); // comments may hold braces
+  const identifiers = (text: string): Set<string> => new Set(text.match(/[A-Za-z_]\w*/g) ?? []);
+  const functions = new Map<string, string>();
+  for (const match of source.matchAll(/^fn\s+(\w+)[^{]*\{/gm)) {
+    const open = match.index! + match[0].length; // just past the body's "{"
+    let depth = 1;
+    let end = open;
+    for (; end < source.length && depth > 0; end++) {
+      if (source[end] === '{') depth++;
+      else if (source[end] === '}') depth--;
+    }
+    functions.set(match[1]!, source.slice(open, end - 1));
+  }
+  const globals = new Map<string, { rest: string; override: boolean }>();
+  for (const match of source.matchAll(/^(?:@[^\n]*\s+)?(override|const|var(?:<[^>\n]*>)?)\s+(\w+)([^\n]*)/gm)) {
+    globals.set(match[2]!, { rest: match[3]!, override: match[1] === 'override' });
+  }
+  // Functions reachable from the entry point, then the globals they read,
+  // then what those globals read (a `const` built from an `override`).
+  const reachable = new Set<string>([entryPoint]);
+  const pending = [entryPoint];
+  while (pending.length > 0) {
+    const body = functions.get(pending.pop()!);
+    if (body === undefined) continue;
+    for (const id of identifiers(body)) {
+      if (functions.has(id) && !reachable.has(id)) {
+        reachable.add(id);
+        pending.push(id);
+      }
+    }
+  }
+  const used = new Set<string>();
+  for (const name of reachable) {
+    const body = functions.get(name);
+    if (body === undefined) continue;
+    for (const id of identifiers(body)) {
+      if (globals.has(id)) used.add(id);
+    }
+  }
+  const globalsQueue = [...used];
+  while (globalsQueue.length > 0) {
+    const rest = globals.get(globalsQueue.pop()!)?.rest;
+    if (rest === undefined) continue;
+    for (const id of identifiers(rest)) {
+      if (globals.has(id) && !used.has(id)) {
+        used.add(id);
+        globalsQueue.push(id);
+      }
+    }
+  }
+  return new Set([...used].filter((name) => globals.get(name)?.override === true));
+}
+
+/**
  * A permissive stand-in for a WebGPU device: every call the driver makes
  * exists and is recorded; nothing computes. Readbacks come back as zeros.
  */
@@ -118,6 +189,8 @@ export function recordingDevice(): FakeGpuRecorder {
   const features = new Set<string>();
   let scopeDepth = 0;
   let pendingError: string | null = null;
+  /** Validation errors raised by the fake's own rules, oldest first; the next error scope reports them. */
+  const validation: string[] = [];
   let lost = false;
   const destroyCount = { count: 0 };
   let resolveLost: (info: GPUDeviceLostInfo) => void = () => undefined;
@@ -129,6 +202,28 @@ export function recordingDevice(): FakeGpuRecorder {
     const obj = fakeObject(objects) as unknown as T;
     obj.descriptor = descriptor;
     return obj;
+  };
+
+  // Dawn's rule for pipeline constants (see shaderInterfaceOverrides): one
+  // that the module's interface does not have invalidates the pipeline, and
+  // the current error scope reports it.
+  const checkConstants = (
+    stage: { module?: unknown; entryPoint?: string; constants?: Record<string, number> } | undefined,
+    pipelineLabel: string | undefined,
+  ): void => {
+    const module = stage?.module as { descriptor?: GPUShaderModuleDescriptor } | undefined;
+    const code = module?.descriptor?.code;
+    if (typeof code !== 'string') return;
+    const names = Object.keys(stage!.constants ?? {});
+    if (names.length === 0) return;
+    const interface_ = shaderInterfaceOverrides(code, stage!.entryPoint ?? 'main');
+    for (const name of names) {
+      if (interface_.has(name)) continue;
+      validation.push(
+        `Pipeline overridable constant "${name}" not found in [ShaderModule "${module?.descriptor?.label ?? stage!.entryPoint ?? ''}"] ` +
+          `(${pipelineLabel ?? 'pipeline'}; overrides in the interface: ${[...interface_].sort().join(', ') || 'none'}).`,
+      );
+    }
   };
 
   const makePass = (kind: 'compute' | 'render', encoderLabel: string | undefined) => ({
@@ -150,7 +245,7 @@ export function recordingDevice(): FakeGpuRecorder {
     popErrorScope: async () => {
       scopeDepth--;
       log.push({ t: 'scope', action: 'pop' });
-      const message = pendingError;
+      const message = pendingError ?? validation.shift() ?? null;
       pendingError = null;
       return message === null ? null : { message };
     },
@@ -187,10 +282,14 @@ export function recordingDevice(): FakeGpuRecorder {
     createShaderModule: (descriptor: GPUShaderModuleDescriptor) => ({ descriptor }) as unknown as GPUShaderModule,
     createRenderPipeline: (descriptor: GPURenderPipelineDescriptor) => {
       pipelines.push(descriptor);
+      for (const stage of [descriptor.vertex, descriptor.fragment]) {
+        checkConstants(stage, descriptor.label);
+      }
       return { descriptor } as unknown as GPURenderPipeline;
     },
     createComputePipeline: (descriptor: GPUComputePipelineDescriptor) => {
       pipelines.push(descriptor);
+      checkConstants(descriptor.compute, descriptor.label);
       return { descriptor } as unknown as GPUComputePipeline;
     },
     createCommandEncoder: (descriptor?: GPUCommandEncoderDescriptor) => {

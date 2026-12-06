@@ -38,7 +38,16 @@ import {
 } from '../src/index.js';
 import { GpuResourceRegistry } from '../src/driver/registry.js';
 import type { AccelStructures } from '../src/accel/accel.js';
-import { quadScene, recordingDevice, withFakeAccelWorker, type FakeGpuRecorder, type FakeLogEntry, type FakeTexture } from './helpers/fake-gpu.js';
+import {
+  quadScene,
+  recordingDevice,
+  shaderInterfaceOverrides,
+  withFakeAccelWorker,
+  type FakeGpuRecorder,
+  type FakeLogEntry,
+  type FakeTexture,
+} from './helpers/fake-gpu.js';
+import { lmPackL1, lmSecondary } from '@lightmapper/shaders';
 
 /** Type guard: the `setBindGroup` entries of the fake's log. */
 function isBind(e: FakeLogEntry): e is Extract<FakeLogEntry, { t: 'bind' }> {
@@ -730,7 +739,58 @@ describe('runPackL1Stage — one compute list, one dispatch per slice', () => {
     expect([...layout.entries].map((e) => e.binding)).toEqual([0, 1]);
     const pipeline = recorder.pipelines.find((p) => p.label === 'lm_pack_l1') as GPUComputePipelineDescriptor;
     expect(pipeline.compute.entryPoint).toBe('main');
+    // No override constant: the shared include declares
+    // cluster_aabb_offset_u32, but nothing this kernel runs uses it, so it is
+    // not in the module's interface — naming it invalidates the pipeline
+    // (the recording fake reports that through the error scope, as Dawn does;
+    // the first SH bake on a real device found the fault).
+    expect(pipeline.compute.constants).toBeUndefined();
     expect(recorder.scopeDepth()).toBe(0);
+  });
+});
+
+describe('the recording fake applies the pipeline-constant rule', () => {
+  it('shaderInterfaceOverrides: what the entry point reaches, and nothing else', () => {
+    // lm_pack_l1 never traces: the shared include's cluster override is declared, not in the interface.
+    expect(shaderInterfaceOverrides(lmPackL1)).toEqual(new Set());
+    // The secondary kernel's own variant constants, and (it traces) the cluster offset.
+    const secondary = shaderInterfaceOverrides(lmSecondary);
+    for (const name of ['USE_SH_LIGHTMAPS', 'USE_LIGHT_TEXTURE_FOR_BOUNCES', 'cluster_aabb_offset_u32']) {
+      expect(secondary.has(name), name).toBe(true);
+    }
+    // An override only a dead function reads is not in the interface; a const built from one is followed.
+    const synthetic = `
+override DEAD: u32 = 0u;
+override ALIVE: u32 = 1u;
+const HALF = ALIVE / 2u;
+fn dead() -> u32 { return DEAD; }
+fn helper() -> u32 { return HALF; }
+@compute @workgroup_size(1)
+fn main() { _ = helper(); }
+`;
+    expect(shaderInterfaceOverrides(synthetic)).toEqual(new Set(['ALIVE']));
+  });
+
+  it('a pipeline naming a constant outside the interface fails its error scope, as on a real device', async () => {
+    const recorder = recordingDevice();
+    const device = recorder.device;
+    const module = device.createShaderModule({ label: 'lm_unused', code: '@compute @workgroup_size(1)\nfn main() {}' });
+    device.pushErrorScope('validation');
+    device.createComputePipeline({
+      label: 'lm_unused',
+      layout: 'auto',
+      compute: { module, entryPoint: 'main', constants: { cluster_aabb_offset_u32: 4 } },
+    });
+    // (The fake resolves the scope with the message, as a browser does; the
+    // driver's withGpuValidation turns it into a rejection.)
+    await expect(device.popErrorScope()).resolves.toMatchObject({
+      message: expect.stringContaining('Pipeline overridable constant "cluster_aabb_offset_u32" not found in [ShaderModule "lm_unused"]'),
+    });
+    // … while a constant the entry point reaches is accepted.
+    device.pushErrorScope('validation');
+    const used = device.createShaderModule({ code: 'override SCALE: f32 = 1.0;\n@compute @workgroup_size(1)\nfn main() { _ = SCALE; }' });
+    device.createComputePipeline({ layout: 'auto', compute: { module: used, entryPoint: 'main', constants: { SCALE: 2 } } });
+    expect(await device.popErrorScope()).toBeNull();
   });
 });
 
@@ -1006,6 +1066,9 @@ describe('bakeIndirectLight — G-buffer → primary → secondary → probes, r
         const pipeline = recorder.pipelines.find((p) => p.label === label) as GPUComputePipelineDescriptor;
         expect(pipeline.compute.constants).toMatchObject({ USE_SH_LIGHTMAPS: 1 });
       }
+      // The pack pass names no override (see runPackL1Stage's test) — the
+      // fake would have failed this bake otherwise.
+      expect((recorder.pipelines.find((p) => p.label === 'lm_pack_l1') as GPUComputePipelineDescriptor).compute.constants).toBeUndefined();
       // 4 chunks → the sum stays in light_accum; the packed result is written
       // to the other one (light_dest). Neither dies before destroy().
       const packIo = recorder.bindGroups.find((b) => b.label === 'lm_pack_l1-io')!;

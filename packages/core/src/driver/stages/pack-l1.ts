@@ -96,7 +96,13 @@ async function packL1StageBody(gpu: GpuBake, options: PackL1StageOptions): Promi
     compute: {
       module: device.createShaderModule({ label: 'lm_pack_l1', code: lmPackL1 }),
       entryPoint: 'main',
-      constants: { cluster_aabb_offset_u32: gpu.clusterAabbOffsetU32 },
+      // No override constants. `cluster_aabb_offset_u32` is declared by the
+      // shared include, but this kernel never traces a ray, so nothing
+      // reachable from `main` uses it — and WebGPU drops an override that
+      // nothing uses from the module's interface. Naming it here is a
+      // validation error ("Pipeline overridable constant … not found") that
+      // silently invalidates the pipeline. (The first SH bake on a real
+      // device found this; the recording fake now applies the same rule.)
     },
   });
 
