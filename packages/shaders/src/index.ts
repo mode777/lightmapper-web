@@ -16,13 +16,20 @@ import lmTraceIncSource from '../wgsl/lm_trace_inc.wgsl?raw';
 import lmParamsIncSource from '../wgsl/lm_params_inc.wgsl?raw';
 import lmDirectLightIncSource from '../wgsl/lm_direct_light_inc.wgsl?raw';
 import lmIndirectLightIncSource from '../wgsl/lm_indirect_light_inc.wgsl?raw';
+import lmDilateIncSource from '../wgsl/lm_dilate_inc.wgsl?raw';
+import lmDenoiseIncSource from '../wgsl/lm_denoise_inc.wgsl?raw';
 import lmDilateSource from '../wgsl/lm_dilate.wgsl?raw';
+import lmDilateShadowmaskSource from '../wgsl/lm_dilate_shadowmask.wgsl?raw';
 import lmPrimarySource from '../wgsl/lm_primary.wgsl?raw';
 import lmRasterSource from '../wgsl/lm_raster.wgsl?raw';
 import lmUnoccludeSource from '../wgsl/lm_unocclude.wgsl?raw';
 import lmSecondarySource from '../wgsl/lm_secondary.wgsl?raw';
 import lmLightProbesSource from '../wgsl/lm_light_probes.wgsl?raw';
 import lmPackL1Source from '../wgsl/lm_pack_l1.wgsl?raw';
+import lmDenoiseSource from '../wgsl/lm_denoise.wgsl?raw';
+import lmDenoiseShadowmaskSource from '../wgsl/lm_denoise_shadowmask.wgsl?raw';
+import lmBlendSeamsLinesSource from '../wgsl/lm_blendseams_lines.wgsl?raw';
+import lmBlendSeamsTrianglesSource from '../wgsl/lm_blendseams_triangles.wgsl?raw';
 
 /** Include-name → source for every shared snippet. */
 const INCLUDES: Record<string, string> = {
@@ -31,6 +38,8 @@ const INCLUDES: Record<string, string> = {
   'lm_params_inc.wgsl': lmParamsIncSource,
   'lm_direct_light_inc.wgsl': lmDirectLightIncSource,
   'lm_indirect_light_inc.wgsl': lmIndirectLightIncSource,
+  'lm_dilate_inc.wgsl': lmDilateIncSource,
+  'lm_denoise_inc.wgsl': lmDenoiseIncSource,
 };
 
 /** Matches `#include "name.wgsl"` lines (same rule as tools/wgsl-check). */
@@ -83,6 +92,12 @@ export const lmDirectLightInc = lmDirectLightIncSource;
 /** Shared indirect-light path loop (`trace_indirect_light`, `trace_environment_color`; declares `source_light`). Not a kernel. */
 export const lmIndirectLightInc = lmIndirectLightIncSource;
 
+/** Shared dilate search (`dilate_texel`, the 8-direction table; §9.11). Not a kernel. */
+export const lmDilateInc = lmDilateIncSource;
+
+/** Shared JNLM denoiser body (`denoise_texel`, bindings 2–4, the MIT attribution block). Not a kernel. */
+export const lmDenoiseInc = lmDenoiseIncSource;
+
 /** G-buffer raster kernel (split pass A/B + edge expansion), render pipelines. */
 export const lmRaster = resolveIncludes(lmRasterSource);
 
@@ -101,5 +116,20 @@ export const lmLightProbes = resolveIncludes(lmLightProbesSource);
 /** SH L0/L1 packing kernel (MODE_PACK_L1_COEFFS), compute 8×8. */
 export const lmPackL1 = resolveIncludes(lmPackL1Source);
 
-/** Dilate kernel (MODE_DILATE), compute 8×8 — the reference port. */
+/** Dilate kernel (MODE_DILATE), compute 8×8 — the reference port; rgba16float destination (the lightmaps). */
 export const lmDilate = resolveIncludes(lmDilateSource);
+
+/** Dilate kernel, rgba8unorm destination — the shadowmask run of the same kernel. */
+export const lmDilateShadowmask = resolveIncludes(lmDilateShadowmaskSource);
+
+/** JNLM denoise kernel (MODE_DENOISE), compute 8×8 — rgba16float destination (the lightmaps, 4 layers per slice with SH). */
+export const lmDenoise = resolveIncludes(lmDenoiseSource);
+
+/** JNLM denoise kernel, rgba8unorm destination — the shadowmask run of the same kernel. */
+export const lmDenoiseShadowmask = resolveIncludes(lmDenoiseShadowmaskSource);
+
+/** Seam-blending line pass (lm_blendseams.glsl `lines`), line-list render pipeline. */
+export const lmBlendSeamsLines = resolveIncludes(lmBlendSeamsLinesSource);
+
+/** Seam-blending depth-mask pass (lm_blendseams.glsl `triangles`), triangle-list render pipeline. */
+export const lmBlendSeamsTriangles = resolveIncludes(lmBlendSeamsTrianglesSource);

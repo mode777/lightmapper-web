@@ -8,6 +8,8 @@
 //
 // Purpose: fill padding texels of each lightmap atlas slice by copying the
 // nearest lit texel (alpha > 0.5) within `4 * supersampling_factor` texels.
+// The search itself (and its quirk) is in lm_dilate_inc.wgsl; the shadowmask
+// run of the same kernel is lm_dilate_shadowmask.wgsl (a rgba8unorm store).
 //
 // Binding map (see docs/DESIGN.md §5 for the canonical map):
 //   group 0 — shared "base" set (lm_common_inc.wgsl):
@@ -17,36 +19,16 @@
 //     binding 1: source_light — texture_2d_array<f32> (sampled, texelFetch-style)
 //   group 2 — per-dispatch Params (push-constant replacement, ADR-0003):
 //     binding 0: Params uniform buffer (dynamic offset)
+//
+// Dispatched over the whole atlas (region_ofs = 0), one dispatch per atlas
+// layer — every slice, or with SH lightmaps all four layers of each.
 
 #include "lm_common_inc.wgsl"
-
-// Mirrors the GLSL push-constant `Params` (32 bytes).
-struct Params {
-  atlas_slice: u32,
-  ray_count: u32,
-  ray_from: u32,
-  ray_to: u32,
-  region_ofs: vec2<i32>,
-  probe_count: u32,
-  denoiser_range: u32,
-}
+#include "lm_params_inc.wgsl"
+#include "lm_dilate_inc.wgsl"
 
 @group(1) @binding(0) var dest_light: texture_storage_2d_array<rgba16float, write>;
 @group(1) @binding(1) var source_light: texture_2d_array<f32>;
-@group(2) @binding(0) var<uniform> params: Params;
-
-// Module-scope var (not const) so runtime indexing is portable across WGSL
-// implementations.
-var<private> directions = array<vec2<i32>, 8>(
-  vec2<i32>(-1, 0),
-  vec2<i32>(0, 1),
-  vec2<i32>(1, 0),
-  vec2<i32>(0, -1),
-  vec2<i32>(-1, -1),
-  vec2<i32>(-1, 1),
-  vec2<i32>(1, -1),
-  vec2<i32>(1, 1),
-);
 
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -57,41 +39,5 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   let slice = i32(params.atlas_slice);
-  let dims = vec2<i32>(textureDimensions(source_light));
-  let max_radius = i32(4.0 * bake_params.supersampling_factor);
-
-  var texel_color = textureLoad(source_light, atlas_pos, slice, 0);
-
-  // GODOT-QUIRK: the original nests an early `break` out of two loops. The
-  // `done` flag reproduces the exact traversal order: per radius, scan the 8
-  // directions and take the *first* lit neighbor — even if the center texel
-  // itself is already lit (a lit center can still be overwritten by the
-  // radius-1 scan before the outer break triggers).
-  var done = false;
-  for (var radius = 1; radius <= max_radius; radius++) {
-    if (done) {
-      break;
-    }
-    for (var i = 0; i < 8; i++) {
-      if (done) {
-        break;
-      }
-      let sample_pos = atlas_pos + directions[i] * radius;
-      // Texture bounds check for robustness.
-      if (sample_pos.x < 0 || sample_pos.y < 0 || sample_pos.x >= dims.x || sample_pos.y >= dims.y) {
-        continue;
-      }
-      let neighbor_color = textureLoad(source_light, sample_pos, slice, 0);
-      if (neighbor_color.a > 0.5) {
-        texel_color = neighbor_color;
-        done = true;
-      }
-    }
-
-    if (texel_color.a > 0.5) {
-      done = true;
-    }
-  }
-
-  textureStore(dest_light, atlas_pos, slice, texel_color);
+  textureStore(dest_light, atlas_pos, slice, dilate_texel(source_light, atlas_pos, slice));
 }
