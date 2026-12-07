@@ -9,6 +9,7 @@ import {
   writeLight,
   writeParams,
   writeRasterPushConstant,
+  writeRasterSeamsPushConstant,
   writeTriangle,
   writeVertex,
   type GpuBakeParameters,
@@ -17,6 +18,7 @@ import {
   type GpuLight,
   type GpuParams,
   type GpuRasterPushConstant,
+  type GpuRasterSeamsPushConstant,
   type GpuTriangle,
   type GpuVertex,
 } from '../src/layout/structs.js';
@@ -187,6 +189,31 @@ describe('GPU struct layouts (byte-exact with Godot)', () => {
     expect(view.getUint32(28, true)).toBe(8);
   });
 
+  it('RasterSeamsPushConstant (lm_blendseams.glsl Params) is 32 bytes, std430', () => {
+    expect(STRUCT_SIZES.rasterSeamsPushConstant).toBe(32);
+    const buf = new ArrayBuffer(STRUCT_SIZES.rasterSeamsPushConstant);
+    const view = new DataView(buf);
+    const p: GpuRasterSeamsPushConstant = {
+      baseIndex: 12,
+      slice: 5,
+      uvOffset: [-0.5 / 1024, 0.5 / 512],
+      debug: 0,
+      blend: 0.5,
+      pad: [0, 0],
+    };
+    writeRasterSeamsPushConstant(view, 0, p);
+    // Offsets per docs/DESIGN.md §4.9 (std430: u32@0, u32@4, f32×2@8,
+    // u32@16, f32@20, u32×2@24) — the layout of C++ RasterSeamsPushConstant.
+    expect(view.getUint32(0, true)).toBe(12);
+    expect(view.getUint32(4, true)).toBe(5);
+    expect(view.getFloat32(8, true)).toBeCloseTo(-0.5 / 1024, 10);
+    expect(view.getFloat32(12, true)).toBeCloseTo(0.5 / 512, 10);
+    expect(view.getUint32(16, true)).toBe(0); // GLSL bool debug, as C++ writes it (uint32_t)
+    expect(view.getFloat32(20, true)).toBe(0.5);
+    expect(view.getUint32(24, true)).toBe(0);
+    expect(view.getUint32(28, true)).toBe(0);
+  });
+
   it('DenoiseParams is 32 bytes', () => {
     const buf = new ArrayBuffer(STRUCT_SIZES.denoiseParams);
     const view = new DataView(buf);
@@ -201,9 +228,16 @@ describe('GPU struct layouts (byte-exact with Godot)', () => {
       pad: 0,
     };
     writeDenoiseParams(view, 0, p);
+    // Offsets per docs/DESIGN.md §4.7 (std140: 4 × f32, i32@16, f32@20,
+    // u32@24, pad@28) — the layout of C++ DenoiseParams.
     expect(view.getFloat32(0, true)).toBe(5);
+    expect(view.getFloat32(4, true)).toBe(1);
+    expect(view.getFloat32(8, true)).toBe(1);
+    expect(view.getFloat32(12, true)).toBeCloseTo(0.1, 8);
     expect(view.getInt32(16, true)).toBe(8);
+    expect(view.getFloat32(20, true)).toBe(10);
     expect(view.getUint32(24, true)).toBe(1);
+    expect(view.getUint32(28, true)).toBe(0);
   });
 
   it('RasterPushConstant (lm_raster.glsl Params) is 64 bytes, std430', () => {

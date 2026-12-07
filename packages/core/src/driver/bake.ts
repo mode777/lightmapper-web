@@ -1,5 +1,5 @@
 /**
- * The bake orchestrator — the M2/M3/M4 subset of `LightmapperRD::bake`
+ * The bake orchestrator — the port of `LightmapperRD::bake`
  * (godot/modules/lightmapper_rd/lightmapper_rd.cpp @
  * 67421f36e5069e62573c44beb8dd2f8f91e065b0). License: MIT (see NOTICE.md).
  *
@@ -14,22 +14,27 @@
  *           (`runDirectLightStage`, region-chunked), the SECONDARY
  *           indirect-light pass (`runIndirectLightStage`, region- and
  *           ray-chunked), the LIGHTPROBES pass (`runLightProbesStage`,
- *           ray-chunked) and — for SH lightmaps — `_pack_l1`
- *           (`runPackL1Stage`). The finishing passes (denoise, dilate,
- *           blend seams) are M5.
+ *           ray-chunked), — for SH lightmaps — `_pack_l1`
+ *           (`runPackL1Stage`), then the finishing passes of M5: `_denoise`
+ *           (`runDenoiseStage`, region-chunked), `_dilate` (`runDilateStage`)
+ *           and BLEND SEAMS (`runBlendSeamsStage`).
  *
- * Three entry points share everything up to the GPU stages:
+ * Four entry points share everything up to their last stage:
  *   bakeGBuffer       stops after the G-buffer and returns its atlases (M2);
  *   bakeDirectLight   continues with the primary pass and returns the
  *                     direct-light lightmap (M3);
  *   bakeIndirectLight continues through the secondary and probe passes and
- *                     returns the baked lightmap and the light probes (M4).
+ *                     returns the baked lightmap and the light probes (M4);
+ *   bakeLightmap      runs the whole graph and returns the finished lightmap
+ *                     (denoised, dilated, seams blended), the shadowmasks
+ *                     and the probes (M5).
  *
  * Progress fractions copy Godot's `p_step_function` calls (0.1 atlas,
  * 0.2 blit, 0.3+0.1·i plotting, 0.47 shaders, 0.49 unocclude, 0.5 direct
  * light, then 0.5+0.1·count/total per region; 0.6 indirect light with
  * 0.6+0.1·count/total per ray chunk; 0.7 light probes with
- * 0.7+0.1·i/n per chunk; 0.9 "Retrieving textures") — they define the UX.
+ * 0.7+0.1·i/n per chunk; 0.8 denoising with 0.8+0.1·s/n per slice;
+ * 0.9 "Retrieving textures") — they define the UX.
  * Returning `false` from `onProgress` aborts (BAKE_ERROR_USER_ABORTED).
  *
  * Resource contract (ARCHITECTURE §6): every GPU resource of a bake is
@@ -44,7 +49,14 @@ import { AccelWorkerHost } from '../accel/accel-worker-client.js';
 import { assembleLights, packLightsBuffer } from '../scene/lights.js';
 import type { BakeScene } from '../scene/bake-scene.js';
 import { GRID_SIZE } from '../accel/accel.js';
-import { CULL_BACK, CULL_DISABLED, CULL_FRONT, type GpuBakeParameters } from '../layout/structs.js';
+import {
+  CULL_BACK,
+  CULL_DISABLED,
+  CULL_FRONT,
+  LIGHT_TYPE_DIRECTIONAL,
+  type GpuBakeParameters,
+  type GpuLight,
+} from '../layout/structs.js';
 import { requestBakeDevice, raceDeviceLost } from './device.js';
 import { GpuResourceRegistry } from './registry.js';
 import { createGpuBake } from './gpu-bake.js';
@@ -73,7 +85,17 @@ import {
   type BakedLightProbes,
 } from './stages/light-probes.js';
 import { runPackL1Stage } from './stages/pack-l1.js';
-import { readbackSlice, type ReadbackImage16F, type ReadbackImage32F } from './readback.js';
+import { denoiseProgress, planDenoiseRegions, runDenoiseStage } from './stages/denoise.js';
+import { runDilateStage } from './stages/dilate.js';
+import { runBlendSeamsStage } from './stages/blendseams.js';
+import {
+  rgba8ToR8,
+  readbackSlice,
+  type ReadbackImage16F,
+  type ReadbackImage32F,
+  type ReadbackImage8,
+  type ReadbackImageR8,
+} from './readback.js';
 import { withGpuValidation } from './error-scope.js';
 import type { GpuBake } from './gpu-bake.js';
 import type { Aabb } from '../math/aabb.js';
@@ -100,7 +122,15 @@ export interface BakeGBufferOptions {
   atlasMaxSize?: number;
   /** Supersampling factor (Godot `p_supersampling_factor`). Default 1. */
   supersampling?: number;
-  /** JNLM denoiser settings; null disables (drives padding + unocclude range). Default { strength: 1, range: 8 }. */
+  /**
+   * Godot `LightmapGI.use_denoiser` / `denoiser_strength` / `denoiser_range`
+   * (JNLM). `null` disables the denoiser. The range always sizes the atlas
+   * padding ("padding always reserves it"); it is also the un-occlusion
+   * reach — with the denoiser off Godot passes 1 there
+   * (`push_constant.denoiser_range = p_use_denoiser ? p_denoiser_range : 1.0`).
+   * Only `bakeLightmap` runs the denoiser itself (M5). Default
+   * `{ strength: 1, range: 8 }`.
+   */
   denoise?: { strength: number; range: number } | null;
   exposureNormalization?: number;
   /** Godot `bounces`. Uploaded in `BakeParameters` by every bake; consumed from `bakeIndirectLight` on. Default 3. */
@@ -155,6 +185,26 @@ export interface BakeIndirectLightOptions extends BakeDirectLightOptions {
    * packed by `lm_pack_l1.wgsl` after the bounce pass. Default false.
    */
   bakeDirectionalSH?: boolean;
+}
+
+export interface BakeLightmapOptions extends BakeIndirectLightOptions {
+  /**
+   * Godot `LightmapGI.shadowmask_mode != NONE` (`p_bake_shadowmask`, M5):
+   * bake a shadowmask — the shadow of the first *dynamic* directional light
+   * (`static: false`) as an r8 atlas per slice, denoised and dilated like
+   * the lightmap. Godot disables it with a warning when the scene has no
+   * dynamic directional light: the bake then returns `shadowmasks: null` and
+   * lists the warning. Default false.
+   */
+  bakeShadowmask?: boolean;
+  /**
+   * Upstream's `debug` flag of the seam-blend pass: the seam lines paint
+   * yellow instead of blending, which shows where the seams are. The
+   * triangle pass shows too — magenta over every chart texel the lines did
+   * not reach (its debug output has alpha 1, which overrides its blend
+   * factor of 0) — so the mask is visible as well. Default false.
+   */
+  blendSeamsDebug?: boolean;
 }
 
 export type BakeGBufferError =
@@ -250,6 +300,59 @@ export type BakeIndirectLightResult =
        * light × `indirect_energy` — what the bounce and probe passes read.
        */
       lightSource: ReadbackImage16F[];
+      /** Ray count the lightmap passes ran with (the preset, after Godot's 16–8192 clamp). */
+      rayCount: number;
+      /** Ray count of the probe pass (the probe preset, after the same clamp). */
+      probeRayCount: number;
+      /** The baked light probes, or null when the scene has none. */
+      probes: BakedLightProbes | null;
+      /** Grown scene bounds used for the grid (feeds previews). */
+      bounds: Aabb;
+      /** Destroy GPU resources held by this bake (readbacks stay valid). */
+      destroy: () => void;
+    }
+  | { ok: false; error: BakeError };
+
+export type BakeLightmapResult =
+  | {
+      ok: true;
+      atlasSize: [number, number];
+      atlasSlices: number;
+      /** Per addMesh, in insertion order. */
+      meshRects: MeshRect[];
+      /**
+       * The finished lightmap per atlas layer (rgbah words) — Godot's
+       * `light_accum_tex` at the end of `bake()`: after the JNLM denoiser,
+       * the dilate and the seam blend. Four entries per atlas slice with SH
+       * lightmaps (L0, L1n1, L1n0, L1p1). Alpha is 1 where a texel is lit
+       * and 0 in the empty atlas (Godot drops it: its textures are RGBH).
+       */
+      lightmap: ReadbackImage16F[];
+      /**
+       * The lightmap before the finishing passes (rgbah words) — what
+       * `bakeIndirectLight` returns as its `lightmap`; the denoise / dilate
+       * / blend-seams input. `lightmap` is derived from it.
+       */
+      rawLightmap: ReadbackImage16F[];
+      /**
+       * `light_accum_tex` right after the primary pass: the direct light
+       * only (one entry per slice; with SH lightmaps four, raw and unpacked).
+       */
+      directLight: ReadbackImage16F[];
+      /**
+       * Godot's `light_source_tex` (the `2_light_primary_*.exr` dump): every
+       * light × `indirect_energy` — what the bounce and probe passes read.
+       */
+      lightSource: ReadbackImage16F[];
+      /**
+       * The shadowmask per slice (r8: 0 = the dynamic light is fully
+       * shadowed there, 255 = fully lit), after the same denoise and dilate
+       * as the lightmap; null unless `bakeShadowmask` was requested and a
+       * dynamic directional light exists.
+       */
+      shadowmasks: ReadbackImageR8[] | null;
+      /** Godot's `WARN_PRINT`s of this bake, verbatim in meaning (e.g. a shadowmask request without a dynamic directional light). */
+      warnings: string[];
       /** Ray count the lightmap passes ran with (the preset, after Godot's 16–8192 clamp). */
       rayCount: number;
       /** Ray count of the probe pass (the probe preset, after the same clamp). */
@@ -391,8 +494,30 @@ export async function bakeIndirectLight(
   return finishBake(ctx, runBake(scene, options, ctx, 'indirect'));
 }
 
+/**
+ * Bake the whole stage graph (M5): everything `bakeIndirectLight` runs,
+ * followed by the finishing passes of `LightmapperRD::bake` — the JNLM
+ * denoiser (unless `denoise` is null), the dilate and the seam blend — and,
+ * on request, a shadowmask. Returns the finished lightmap, the un-finished
+ * one it was derived from, the shadowmasks and the probes.
+ *
+ * With the stage graph complete this is the `bake()` of DESIGN §1; the
+ * `Lightmapper` class that sketch wraps it in is M6's package polish.
+ * Same cancellation and failure contract as `bakeGBuffer`.
+ */
+export async function bakeLightmap(
+  scene: BakeScene,
+  options: BakeLightmapOptions = {},
+): Promise<BakeLightmapResult> {
+  const ctx: BakeContext = { ownedDevice: null };
+  // Invalid options are programming errors: fail before any work is done.
+  resolveIndirectOptions(options);
+  resolveFinishingOptions(options);
+  return finishBake(ctx, runBake(scene, options, ctx, 'finish'));
+}
+
 /** How far `runBake` goes — one stop per public entry point. */
-type BakeDepth = 'gbuffer' | 'direct' | 'indirect';
+type BakeDepth = 'gbuffer' | 'direct' | 'indirect' | 'finish';
 
 /** The M4 options after defaults and validation (Godot's node-level rules). */
 export interface IndirectOptions {
@@ -433,12 +558,45 @@ export function resolveIndirectOptions(options: BakeIndirectLightOptions): Indir
   };
 }
 
+/** The M5 options after defaults and validation. */
+export interface FinishingOptions {
+  /** The JNLM settings, or null when the denoiser is off. */
+  denoise: { strength: number; range: number } | null;
+  bakeShadowmask: boolean;
+  blendSeamsDebug: boolean;
+}
+
+/**
+ * Apply the defaults to the M5 options and validate them where Godot's node
+ * would not. (Exported for unit tests.)
+ */
+export function resolveFinishingOptions(options: BakeLightmapOptions): FinishingOptions {
+  // Godot: LightmapGI.use_denoiser defaults to true.
+  const denoise = options.denoise === undefined ? { strength: 1, range: 8 } : options.denoise;
+  if (denoise !== null) {
+    // The property hints of LightmapGI: denoiser_strength ≥ 0.001 (a zero
+    // light bandwidth makes the kernel's patch distance divide by zero),
+    // denoiser_range 1…20 (a search window of nothing is not a filter).
+    if (!Number.isFinite(denoise.strength) || denoise.strength <= 0) {
+      throw new RangeError(`denoise.strength: ${denoise.strength} is not a finite positive number (Godot: LightmapGI.denoiser_strength)`);
+    }
+    if (!Number.isInteger(denoise.range) || denoise.range < 1) {
+      throw new RangeError(`denoise.range: ${denoise.range} is not an integer ≥ 1 (Godot: LightmapGI.denoiser_range)`);
+    }
+  }
+  return {
+    denoise,
+    bakeShadowmask: options.bakeShadowmask ?? false,
+    blendSeamsDebug: options.blendSeamsDebug ?? false,
+  };
+}
+
 /**
  * Map the bake body's outcome to the typed result: typed failures and
  * thrown signals free a device this bake created (a caller's device is
  * never touched); a successful result takes the device over.
  */
-async function finishBake<T extends BakeGBufferResult | BakeDirectLightResult | BakeIndirectLightResult>(
+async function finishBake<T extends BakeGBufferResult | BakeDirectLightResult | BakeIndirectLightResult | BakeLightmapResult>(
   ctx: BakeContext,
   body: Promise<T>,
 ): Promise<T> {
@@ -461,16 +619,20 @@ async function finishBake<T extends BakeGBufferResult | BakeDirectLightResult | 
 async function runBake(scene: BakeScene, options: BakeDirectLightOptions, ctx: BakeContext, depth: 'gbuffer'): Promise<BakeGBufferResult>;
 async function runBake(scene: BakeScene, options: BakeDirectLightOptions, ctx: BakeContext, depth: 'direct'): Promise<BakeDirectLightResult>;
 async function runBake(scene: BakeScene, options: BakeIndirectLightOptions, ctx: BakeContext, depth: 'indirect'): Promise<BakeIndirectLightResult>;
+async function runBake(scene: BakeScene, options: BakeLightmapOptions, ctx: BakeContext, depth: 'finish'): Promise<BakeLightmapResult>;
 async function runBake(
   scene: BakeScene,
-  options: BakeIndirectLightOptions,
+  options: BakeLightmapOptions,
   ctx: BakeContext,
   depth: BakeDepth,
-): Promise<BakeGBufferResult | BakeDirectLightResult | BakeIndirectLightResult> {
+): Promise<BakeGBufferResult | BakeDirectLightResult | BakeIndirectLightResult | BakeLightmapResult> {
   const bias = options.bias ?? 0.01;
   const supersampling = options.supersampling ?? 1;
   const atlasMaxSize = options.atlasMaxSize ?? 2048;
-  const denoise = options.denoise ?? { strength: 1, range: 8 };
+  // The M5 options, validated (bakeLightmap resolved them before any work;
+  // the earlier entry points only read the denoiser settings).
+  const finishing = resolveFinishingOptions(options);
+  const denoise = finishing.denoise;
   const onProgress = options.onProgress;
 
   const step: Step = (fraction, message) => {
@@ -511,9 +673,17 @@ async function runBake(
     );
   });
 
+  const lights = assembleLights(scene.lights);
+  const lightsBytes = packLightsBuffer(lights);
+
   // Godot passes the raw denoiser_range to the atlas sizing regardless of
-  // whether the denoiser is on (padding always reserves it).
-  const denoiserRange = denoise?.range ?? 8;
+  // whether the denoiser is on (padding always reserves it) …
+  const paddingRange = denoise?.range ?? 8;
+  // … but the push constant carries 1 when the denoiser is off
+  // (`push_constant.denoiser_range = p_use_denoiser ? p_denoiser_range : 1.0`):
+  // the un-occlusion kernel pushes a texel out by denoiser_range texels only
+  // when a filter of that width follows.
+  const denoiserRange = denoise?.range ?? 1;
 
   const deviceRequest = await requestBakeDevice({
     device: options.device,
@@ -531,12 +701,23 @@ async function runBake(
     {
       maxTextureSize: atlasMaxSize,
       deviceMaxTextureSize: device.limits.maxTextureDimension2D,
-      denoiserRange,
+      denoiserRange: paddingRange,
       supersamplingFactor: supersampling,
     },
   );
   if (!layout.ok) {
     return { ok: false, error: layout.error };
+  }
+
+  // Find any directional light suitable for shadowmasking — a directional
+  // light whose bake mode is dynamic. Godot checks after the atlas layout
+  // and disables the shadowmask with a warning when there is none.
+  const warnings: string[] = [];
+  const shadowmaskRequested = depth === 'finish' && finishing.bakeShadowmask;
+  const dynamicDirectional = shadowmaskLightIndices(lights);
+  const bakeShadowmask = shadowmaskRequested && dynamicDirectional.length > 0;
+  if (shadowmaskRequested && !bakeShadowmask) {
+    warnings.push('Shadowmask disabled: no directional light with their bake mode set to dynamic exists.');
   }
 
   step(0.2, 'Blitting albedo and emission');
@@ -584,9 +765,6 @@ async function runBake(
 
   /* Global parameters (bake_parameters_buffer assembly) */
 
-  const lights = assembleLights(scene.lights);
-  const lightsBytes = packLightsBuffer(lights);
-
   const bounds = accel.bounds;
   const gridSize = accel.gridSize;
   const bakeParameters: GpuBakeParameters = {
@@ -605,12 +783,19 @@ async function runBake(
     exposureNormalization: options.exposureNormalization ?? 1,
     bounces: options.bounces ?? DEFAULT_BOUNCES,
     bounceIndirectEnergy: options.bounceIndirectEnergy ?? 1,
-    shadowmaskLightIdx: -1,
+    // "Find the directional light index in the sorted lights array": the
+    // first dynamic directional light of the type-sorted list.
+    shadowmaskLightIdx: bakeShadowmask ? dynamicDirectional[0]! : -1,
     transparencyRays: MAX_TRANSPARENCY_RAYS,
     supersamplingFactor: supersampling,
   };
 
   const clusterData: ClusterData = packClusterData(accel.clusterIndices, accel.clusterAabbs);
+  if (bakeShadowmask && dynamicDirectional.length > 1) {
+    warnings.push(
+      `${dynamicDirectional.length} directional lights detected for shadowmask baking. Only the first one will be used.`,
+    );
+  }
 
   /* GPU stages */
 
@@ -684,9 +869,10 @@ async function runBake(
 
     /* PRIMARY (direct) LIGHT PASS */
 
-    // The M4 options, validated (bakeIndirectLight resolved them before any
-    // work; the earlier entry points only upload the two scalar fields).
-    const indirect = depth === 'indirect' ? resolveIndirectOptions(options) : null;
+    // The M4 options, validated (bakeIndirectLight / bakeLightmap resolved
+    // them before any work; the earlier entry points only upload the two
+    // scalar fields).
+    const indirect = depth === 'direct' ? null : resolveIndirectOptions(options); // 'gbuffer' returned above
 
     step(0.5, 'Plot direct lighting');
     // Set ray count to the quality used for direct light and bounces.
@@ -698,6 +884,7 @@ async function runBake(
         regions: planRegions(layout.atlasSize, options.regionSize ?? DEFAULT_REGION_SIZE),
         gbuffer: gbuffer.textures,
         shLightmaps: indirect?.bakeDirectionalSH ?? false,
+        shadowmask: bakeShadowmask,
         onRegion: (count, total) => {
           const progress = directLightProgress(count, total);
           step(progress.fraction, progress.message);
@@ -731,8 +918,11 @@ async function runBake(
       return environment;
     };
 
-    // light_accum_tex: the texture the lightmap lives in.
+    // light_accum_tex: the texture the lightmap lives in;
+    // light_accum_tex2: its swap partner (the stale half of the ping-pong
+    // pair after the secondary pass) — the finishing passes swap between them.
     let lightmapTex = direct.textures.lightAccum;
+    let staleTex = direct.textures.lightDest;
     if (indirect.bounces > 0) {
       step(0.6, 'Integrate indirect lighting');
       const secondary = await Promise.race([
@@ -755,9 +945,10 @@ async function runBake(
         deviceLost,
       ]);
       lightmapTex = secondary.accum;
-      if (!indirect.bakeDirectionalSH) {
-        // Nothing reads the stale half of the ping-pong pair any more
-        // (the denoise / dilate passes of M5 will want it back).
+      staleTex = secondary.stale;
+      if (!indirect.bakeDirectionalSH && depth !== 'finish') {
+        // Nothing reads the stale half of the ping-pong pair any more (the
+        // finishing passes of M5 swap it back in).
         registry.destroyTexture(secondary.stale);
       }
     }
@@ -800,25 +991,174 @@ async function runBake(
 
     if (indirect.bakeDirectionalSH) {
       // SWAP(light_accum_tex, light_accum_tex2); _pack_l1(source, dest)
-      const packed = direct.textures.lightDest === lightmapTex ? direct.textures.lightAccum : direct.textures.lightDest;
+      const packed = staleTex;
       await Promise.race([
         runPackL1Stage(gpu, { source: lightmapTex, dest: packed, denoiserRange }),
         deviceLost,
       ]);
+      staleTex = lightmapTex;
       lightmapTex = packed;
     }
 
-    /* readback (DEBUG_TEXTURES `4_light_secondary_*`) */
+    const shLayers = indirect.bakeDirectionalSH ? 4 : 1;
+    const layers = layout.atlasSlices * shLayers;
+    const readLightAtlas = (texture: GPUTexture): Promise<ReadbackImage16F[]> =>
+      withGpuValidation(device, 'Lightmap readback', async () => {
+        const out: ReadbackImage16F[] = [];
+        for (let i = 0; i < layers; i++) {
+          out.push((await readbackSlice(device, texture, 'rgba16float', i)) as ReadbackImage16F);
+        }
+        return out;
+      });
+
+    if (depth !== 'finish') {
+      /* readback (DEBUG_TEXTURES `4_light_secondary_*`) */
+
+      step(0.9, 'Retrieving textures');
+      const lightmap = await readLightAtlas(lightmapTex);
+
+      return {
+        ok: true,
+        atlasSize: layout.atlasSize,
+        atlasSlices: layout.atlasSlices,
+        meshRects,
+        lightmap,
+        directLight: direct.lightmap,
+        lightSource: direct.lightSource,
+        rayCount,
+        probeRayCount,
+        probes,
+        bounds,
+        destroy: takeDevice(),
+      };
+    }
+
+    /* FINISHING PASSES (M5): denoise → dilate → blend seams */
+
+    // Godot's two light textures after the SWAPs so far: [0] is
+    // light_accum_tex (the lightmap), [1] light_accum_tex2; every pass
+    // starts with SWAP(light_accum_tex, light_accum_tex2) and reads [1]
+    // into [0]. Same for the shadowmask pair.
+    const lightPair: [GPUTexture, GPUTexture] = [lightmapTex, staleTex];
+    const swap = (pair: [GPUTexture, GPUTexture]): void => {
+      const first = pair[0];
+      pair[0] = pair[1]!;
+      pair[1] = first!;
+    };
+    const shadowmaskPair: [GPUTexture, GPUTexture] | null =
+      direct.textures.shadowmask === null ? null : [direct.textures.shadowmask[0], direct.textures.shadowmask[1]];
+
+    // Not a Godot step: the un-finished lightmap is read back here for the
+    // demo and the analytic self-check (what `bakeIndirectLight` returns).
+    const rawLightmap = await readLightAtlas(lightmapTex);
+
+    const regionSize = options.regionSize ?? DEFAULT_REGION_SIZE;
+    if (denoise !== null) {
+      step(0.8, 'Denoising');
+      const onSlice = (s: number, atlasSlices: number): void => {
+        const progress = denoiseProgress(s, atlasSlices);
+        step(progress.fraction, progress.message);
+      };
+      // SWAP(light_accum_tex, light_accum_tex2);
+      // _denoise(light_accum_tex2, normal_tex, light_accum_tex, unocclude_tex, …)
+      swap(lightPair);
+      await Promise.race([
+        runDenoiseStage(gpu, {
+          source: lightPair[1],
+          dest: lightPair[0],
+          normal: gbuffer.textures.normal,
+          unocclude: gbuffer.textures.unocclude,
+          strength: denoise.strength,
+          range: denoise.range,
+          regions: planDenoiseRegions(layout.atlasSize, regionSize, indirect.bakeDirectionalSH),
+          shLightmaps: indirect.bakeDirectionalSH,
+          variant: 'lightmap',
+          denoiserRange,
+          onSlice,
+        }),
+        deviceLost,
+      ]);
+      if (shadowmaskPair !== null) {
+        // SWAP(shadowmask_tex, shadowmask_tex2); the same denoise over the
+        // shadowmasks (never SH: slice_count 1).
+        swap(shadowmaskPair);
+        await Promise.race([
+          runDenoiseStage(gpu, {
+            source: shadowmaskPair[1],
+            dest: shadowmaskPair[0],
+            normal: gbuffer.textures.normal,
+            unocclude: gbuffer.textures.unocclude,
+            strength: denoise.strength,
+            range: denoise.range,
+            regions: planDenoiseRegions(layout.atlasSize, regionSize, false),
+            shLightmaps: false,
+            variant: 'shadowmask',
+            denoiserRange,
+            onSlice,
+          }),
+          deviceLost,
+        ]);
+      }
+    }
+    // The denoiser was the G-buffer's last consumer (not a Godot step: it
+    // frees everything at the end of bake()).
+    registry.destroyTexture(gbuffer.textures.position);
+    registry.destroyTexture(gbuffer.textures.normal);
+    registry.destroyTexture(gbuffer.textures.unocclude);
+
+    /* DILATE */
+    {
+      // SWAP(light_accum_tex, light_accum_tex2);
+      // _dilate(light_accum_tex2, light_accum_tex, atlas_slices * (p_bake_sh ? 4 : 1))
+      swap(lightPair);
+      await Promise.race([
+        runDilateStage(gpu, { source: lightPair[1], dest: lightPair[0], layers, denoiserRange, variant: 'lightmap' }),
+        deviceLost,
+      ]);
+      if (shadowmaskPair !== null) {
+        // SWAP(shadowmask_tex, shadowmask_tex2); _dilate(shadowmask_tex2, shadowmask_tex, atlas_slices)
+        swap(shadowmaskPair);
+        await Promise.race([
+          runDilateStage(gpu, {
+            source: shadowmaskPair[1],
+            dest: shadowmaskPair[0],
+            layers: layout.atlasSlices,
+            denoiserRange,
+            variant: 'shadowmask',
+          }),
+          deviceLost,
+        ]);
+      }
+    }
+
+    /* BLEND SEAMS */
+    await Promise.race([
+      runBlendSeamsStage(gpu, {
+        accum: lightPair[0],
+        copyTarget: lightPair[1],
+        depth: gbuffer.textures.depth,
+        layers,
+        subslices: shLayers,
+        debug: finishing.blendSeamsDebug,
+      }),
+      deviceLost,
+    ]);
+
+    // The seam blend was the depth buffer's last consumer (not a Godot
+    // step: it frees the raster resources at the end of bake()).
+    registry.destroyTexture(gbuffer.textures.depth);
 
     step(0.9, 'Retrieving textures');
-    const shLayers = indirect.bakeDirectionalSH ? 4 : 1;
-    const lightmap = await withGpuValidation(device, 'Lightmap readback', async () => {
-      const out: ReadbackImage16F[] = [];
-      for (let i = 0; i < layout.atlasSlices * shLayers; i++) {
-        out.push((await readbackSlice(device, lightmapTex, 'rgba16float', i)) as ReadbackImage16F);
+    // BLEND SEAMS renders into light_accum_tex — the pair's [0] again.
+    const lightmap = await readLightAtlas(lightPair[0]);
+    let shadowmasks: ReadbackImageR8[] | null = null;
+    if (shadowmaskPair !== null) {
+      shadowmasks = [];
+      for (let i = 0; i < layout.atlasSlices; i++) {
+        // "img->convert(Image::FORMAT_R8)": the red channel of the rgba8 atlas.
+        shadowmasks.push(rgba8ToR8((await readbackSlice(device, shadowmaskPair[0], 'rgba8unorm', i)) as ReadbackImage8));
       }
-      return out;
-    });
+    }
 
     return {
       ok: true,
@@ -826,8 +1166,11 @@ async function runBake(
       atlasSlices: layout.atlasSlices,
       meshRects,
       lightmap,
+      rawLightmap,
       directLight: direct.lightmap,
       lightSource: direct.lightSource,
+      shadowmasks,
+      warnings,
       rayCount,
       probeRayCount,
       probes,
@@ -838,6 +1181,24 @@ async function runBake(
     registry.destroyAll();
     throw error;
   }
+}
+
+/**
+ * The directional lights a shadowmask can be baked from — Godot's "Find any
+ * directional light suitable for shadowmasking": `lights[i].type ==
+ * LIGHT_TYPE_DIRECTIONAL && !lights[i].static_bake`. Their indices in the
+ * type-sorted light list, in order; the first is the one the primary kernel
+ * stores (`shadowmask_light_idx`, "Only %s will be used"). (Exported for
+ * unit tests.)
+ */
+export function shadowmaskLightIndices(lights: readonly GpuLight[]): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < lights.length; i++) {
+    if (lights[i]!.type === LIGHT_TYPE_DIRECTIONAL && lights[i]!.staticBake === 0) {
+      out.push(i);
+    }
+  }
+  return out;
 }
 
 /** MeshInput.cullMode name → GPU value (CullMode enum). */

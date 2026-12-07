@@ -36,6 +36,28 @@ export interface ReadbackImage8 {
   data: Uint8Array<ArrayBuffer>;
 }
 
+/** One byte per texel — the red channel of an rgba8 readback. */
+export interface ReadbackImageR8 {
+  width: number;
+  height: number;
+  /** r, 1 byte per texel. */
+  data: Uint8Array<ArrayBuffer>;
+}
+
+/**
+ * Keep the red channel of an rgba8 readback — the port of Godot's
+ * `img->convert(Image::FORMAT_R8)` on the shadowmask atlases (lightmapper_rd.cpp,
+ * the readback at the end of `bake()`).
+ */
+export function rgba8ToR8(image: ReadbackImage8): ReadbackImageR8 {
+  const texels = image.width * image.height;
+  const out = new Uint8Array(texels);
+  for (let i = 0; i < texels; i++) {
+    out[i] = image.data[i * 4]!;
+  }
+  return { width: image.width, height: image.height, data: out };
+}
+
 const BYTES_PER_PIXEL = {
   rgba32float: 16,
   rgba16float: 8,

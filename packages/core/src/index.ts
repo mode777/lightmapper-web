@@ -29,4 +29,7 @@ export * from './driver/stages/direct-light.js';
 export * from './driver/stages/indirect-light.js';
 export * from './driver/stages/light-probes.js';
 export * from './driver/stages/pack-l1.js';
+export * from './driver/stages/denoise.js';
+export * from './driver/stages/dilate.js';
+export * from './driver/stages/blendseams.js';
 export * from './driver/bake.js';

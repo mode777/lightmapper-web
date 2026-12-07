@@ -8,7 +8,7 @@
 
 import { f16ToF32 } from '../math/float16.js';
 import type { Aabb } from '../math/aabb.js';
-import type { ReadbackImage16F, ReadbackImage32F, ReadbackImage8 } from './readback.js';
+import type { ReadbackImage16F, ReadbackImage32F, ReadbackImage8, ReadbackImageR8 } from './readback.js';
 
 export type Rgba8Image = ReadbackImage8;
 
@@ -177,6 +177,63 @@ export function lightStats(image: ReadbackImage16F): { lit: number; mean: number
     max = Math.max(max, texelMax);
   }
   return { lit: texels > 0 ? lit / texels : 0, mean: lit > 0 ? sum / lit : 0, max, nan };
+}
+
+/**
+ * A shadowmask atlas (r8) → grayscale rgba8: 0 (the dynamic light fully
+ * shadowed there) is black, 255 (fully lit) white.
+ */
+export function shadowmaskToPreview(image: ReadbackImageR8): Rgba8Image {
+  const texels = image.width * image.height;
+  const out = new Uint8Array(texels * 4);
+  for (let i = 0; i < texels; i++) {
+    out[i * 4] = image.data[i]!;
+    out[i * 4 + 1] = image.data[i]!;
+    out[i * 4 + 2] = image.data[i]!;
+    out[i * 4 + 3] = 255;
+  }
+  return { width: image.width, height: image.height, data: out };
+}
+
+/** Paint an rgba8 image onto a fresh canvas (browser only). */
+function toCanvas(image: Rgba8Image): HTMLCanvasElement {
+  if (typeof document === 'undefined') {
+    throw new Error('toCanvas requires a browser DOM (canvas)');
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = image.width;
+  canvas.height = image.height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('toCanvas: 2D canvas context unavailable');
+  }
+  ctx.putImageData(new ImageData(new Uint8ClampedArray(image.data), image.width, image.height), 0, 0);
+  return canvas;
+}
+
+/**
+ * An HDR light atlas as a downloadable PNG blob, tone-mapped at `exposure`
+ * (`lightToPreview`'s map). (Exported for the demo's download buttons.)
+ */
+export async function lightToPngBlob(image: ReadbackImage16F, exposure = 1): Promise<Blob> {
+  const blob = await new Promise<Blob | null>((resolve) => {
+    toCanvas(lightToPreview(image, exposure)).toBlob(resolve, 'image/png');
+  });
+  if (blob === null) {
+    throw new Error('lightToPngBlob: the browser could not encode the PNG');
+  }
+  return blob;
+}
+
+/** A shadowmask atlas (r8) as a downloadable PNG blob. */
+export async function shadowmaskToPngBlob(image: ReadbackImageR8): Promise<Blob> {
+  const blob = await new Promise<Blob | null>((resolve) => {
+    toCanvas(shadowmaskToPreview(image)).toBlob(resolve, 'image/png');
+  });
+  if (blob === null) {
+    throw new Error('shadowmaskToPngBlob: the browser could not encode the PNG');
+  }
+  return blob;
 }
 
 /** Draw an rgba8 image into a canvas 2D context, scaled to the canvas size. */

@@ -23,10 +23,14 @@
  *    `await device.queue.onSubmittedWorkDone()` — the non-blocking
  *    equivalent, which yields to the event loop between regions.
  *  - ADR-0015: the kernel's USE_SH_LIGHTMAPS / USE_SHADOWMASK variants are
- *    pipeline override constants; shadowmask is off here (M5). USE_SH_LIGHTMAPS
- *    is an option (M4): with it on, accum_light has 4 × atlas_slices layers
- *    (L0, L1n1, L1n0, L1p1 per slice). Binding 5 (shadowmask) stays in every
- *    pipeline's interface, so a 1×1×1 dummy stands in while the variant is off.
+ *    pipeline override constants. USE_SH_LIGHTMAPS is an option (M4): with it
+ *    on, accum_light has 4 × atlas_slices layers (L0, L1n1, L1n0, L1p1 per
+ *    slice). `shadowmask` (M5) is Godot `p_bake_shadowmask`: the primary
+ *    kernel then stores the shadow of `bake_params.shadowmask_light_idx`
+ *    into a rgba8unorm atlas — two of them exist, `shadowmask_tex` and
+ *    `shadowmask_tex2`, the pair the denoise and dilate passes swap. Binding
+ *    5 stays in every pipeline's interface, so a 1×1×1 dummy stands in
+ *    while the variant is off (and is freed with the pass, as before).
  *  - PORT: Godot also creates and clears `light_dest_tex` and binds it to
  *    the primary pass as "will be unused". The kernel declares no binding 1
  *    (see lm_primary.wgsl), so nothing is bound there — but the texture
@@ -187,6 +191,14 @@ export interface DirectLightStageOptions {
    */
   shLightmaps?: boolean;
   /**
+   * Godot `p_bake_shadowmask` → `USE_SHADOWMASK` (ADR-0015): store the shadow
+   * of the directional light `bake_params.shadowmask_light_idx` names into
+   * a rgba8unorm atlas (rgb = shadow, a = 1 on covered texels). The caller
+   * decides whether one exists — Godot disables shadowmasks when no
+   * dynamic directional light does. Default false.
+   */
+  shadowmask?: boolean;
+  /**
    * Called after every submitted region with (count, total) — progress and
    * cancellation (Godot's step function). Throwing aborts the stage at that
    * region boundary.
@@ -205,6 +217,12 @@ export interface LightTextures {
    * the primary pass — the secondary pass's first ping-pong destination.
    */
   lightDest: GPUTexture;
+  /**
+   * `shadowmask_tex` and `shadowmask_tex2` ("shadowmask" block,
+   * DATA_FORMAT_R8G8B8A8_UNORM, each cleared to (0,0,0,0)): only when
+   * shadowmasks are baked; the denoise and dilate passes swap the pair.
+   */
+  shadowmask: readonly [GPUTexture, GPUTexture] | null;
 }
 
 export interface DirectLightStageOutputs {
@@ -257,14 +275,30 @@ async function directLightStageBody(gpu: GpuBake, options: DirectLightStageOptio
     usage: lightUsage,
   });
 
+  // shadowmask (Godot: "if (p_bake_shadowmask) { … R8G8B8A8_UNORM … }",
+  // "COLOR_ATTACHMENT | SAMPLING | STORAGE | CAN_COPY_FROM | CAN_COPY_TO |
+  // CAN_UPDATE"; each cleared to (0,0,0,0), which is WebGPU's zero init).
+  const shadowmask = options.shadowmask === true;
+  const shadowmaskUsage =
+    TEXTURE_USAGE.RENDER_ATTACHMENT | TEXTURE_USAGE.TEXTURE_BINDING | TEXTURE_USAGE.STORAGE_BINDING |
+    TEXTURE_USAGE.COPY_SRC | TEXTURE_USAGE.COPY_DST;
+  const shadowmaskPair: readonly [GPUTexture, GPUTexture] | null = shadowmask
+    ? [
+        registry.texture({ label: 'lightmapper-shadowmask', size: lightSize, format: 'rgba8unorm', usage: shadowmaskUsage }),
+        registry.texture({ label: 'lightmapper-shadowmask-2', size: lightSize, format: 'rgba8unorm', usage: shadowmaskUsage }),
+      ]
+    : null;
   // Binding 5 exists in every lm_primary layout (ADR-0015); with the
   // shadowmask variant off it gets a 1×1×1 stand-in.
-  const shadowmaskDummy = registry.texture({
-    label: 'lightmapper-shadowmask-dummy',
-    size: { width: 1, height: 1, depthOrArrayLayers: 1 },
-    format: 'rgba8unorm',
-    usage: TEXTURE_USAGE.STORAGE_BINDING,
-  });
+  const shadowmaskDummy = shadowmask
+    ? null
+    : registry.texture({
+        label: 'lightmapper-shadowmask-dummy',
+        size: { width: 1, height: 1, depthOrArrayLayers: 1 },
+        format: 'rgba8unorm',
+        usage: TEXTURE_USAGE.STORAGE_BINDING,
+      });
+  const shadowmaskBinding = (shadowmaskPair ?? [shadowmaskDummy!])[0]!;
 
   /* --- PRIMARY uniform set (set 1) + pipeline -------------------------- */
 
@@ -288,7 +322,7 @@ async function directLightStageBody(gpu: GpuBake, options: DirectLightStageOptio
       { binding: 2, resource: options.gbuffer.position.createView({ dimension: '2d-array' }) },
       { binding: 3, resource: options.gbuffer.normal.createView({ dimension: '2d-array' }) },
       { binding: 4, resource: lightAccumTex.createView({ dimension: '2d-array' }) },
-      { binding: 5, resource: shadowmaskDummy.createView({ dimension: '2d-array' }) },
+      { binding: 5, resource: shadowmaskBinding.createView({ dimension: '2d-array' }) },
     ],
   });
   const pipeline = device.createComputePipeline({
@@ -300,7 +334,7 @@ async function directLightStageBody(gpu: GpuBake, options: DirectLightStageOptio
       constants: {
         cluster_aabb_offset_u32: gpu.clusterAabbOffsetU32,
         USE_SH_LIGHTMAPS: shLightmaps ? 1 : 0,
-        USE_SHADOWMASK: 0,
+        USE_SHADOWMASK: shadowmask ? 1 : 0,
       },
     },
   });
@@ -332,7 +366,9 @@ async function directLightStageBody(gpu: GpuBake, options: DirectLightStageOptio
   }
 
   // The stand-in only ever backs an unused binding.
-  registry.destroyTexture(shadowmaskDummy);
+  if (shadowmaskDummy !== null) {
+    registry.destroyTexture(shadowmaskDummy);
+  }
 
   /* --- readback (DEBUG_TEXTURES `2_light_primary_*` + the lightmap) ----- */
 
@@ -349,6 +385,6 @@ async function directLightStageBody(gpu: GpuBake, options: DirectLightStageOptio
   return {
     lightSource,
     lightmap,
-    textures: { lightSource: lightSourceTex, lightAccum: lightAccumTex, lightDest: lightDestTex },
+    textures: { lightSource: lightSourceTex, lightAccum: lightAccumTex, lightDest: lightDestTex, shadowmask: shadowmaskPair },
   };
 }

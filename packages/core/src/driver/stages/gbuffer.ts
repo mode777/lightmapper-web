@@ -63,6 +63,13 @@ export interface GBufferTextures {
   normal: GPUTexture;
   /** rgba32float: r = un-occlusion mask (1 = the position was pushed out). */
   unocclude: GPUTexture;
+  /**
+   * `raster_depth_buffer` (depth32float) — lives as long as the bake: the
+   * seam-blend pass of M5 renders under it again (same texture, cleared per
+   * layer), exactly as in Godot where it is freed with the raster resources
+   * at the very end.
+   */
+  depth: GPUTexture;
 }
 
 export interface GBufferStageOutputs {
@@ -345,7 +352,7 @@ async function gbufferStageBody(gpu: GpuBake, options: GBufferStageOptions): Pro
   registry.destroyTexture(positionTex);
   registry.destroyTexture(unoccludeTex);
 
-  const textures: GBufferTextures = { position: positionOutTex, normal: normalTex, unocclude: unoccludeOutTex };
+  const textures: GBufferTextures = { position: positionOutTex, normal: normalTex, unocclude: unoccludeOutTex, depth: depthTex };
   if (!options.readback) {
     return { position: null, unocclude: null, normal: null, textures };
   }

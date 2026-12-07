@@ -1,6 +1,7 @@
-import { BakeScene } from '../../src/index.js';
+import { BakeScene, ParamsRing, type GpuBake, type GpuBakeParameters } from '../../src/index.js';
 import { createAccelerationStructures } from '../../src/accel/accel.js';
 import type { AccelRequestMessage, AccelResponseMessage } from '../../src/accel/worker.js';
+import { GpuResourceRegistry } from '../../src/driver/registry.js';
 
 /**
  * Test doubles shared by the driver tests (node, no WebGPU globals).
@@ -47,10 +48,11 @@ export function fakeDevice(): {
 
 export type FakeLogEntry =
   | { t: 'scope'; action: 'push' | 'pop' }
-  | { t: 'write'; offset: number; /** First 32 bytes of the write (a `Params` struct fits). */ head: Uint8Array }
+  | { t: 'write'; offset: number; /** First 256 bytes of the write (a `Params` struct, a RasterPushConstant and the whole BakeParameters fit). */ head: Uint8Array; /** The buffer written (the fake's `{ descriptor }`). */ buffer: unknown }
   | { t: 'bind'; pass: 'compute' | 'render'; group: number; dynamic: number | undefined; /** The bind group object handed to setBindGroup. */ bindGroup: unknown }
   | { t: 'dispatch'; encoder: string | undefined; x: number; y: number }
-  | { t: 'draw'; count: number }
+  | { t: 'draw'; count: number; /** The pipeline bound for the draw (the fake's `{ descriptor }` render pipeline, if any). */ pipeline: unknown }
+  | { t: 'renderPass'; encoder: string | undefined; descriptor: GPURenderPassDescriptor }
   | { t: 'copy'; texture: unknown } // readback copyTextureToBuffer
   | { t: 'copyTexture'; encoder: string | undefined; from: unknown; to: unknown } // copyTextureToTexture (layer gather)
   | { t: 'copyBuffer'; encoder: string | undefined; /** Bytes requested by copyBufferToBuffer. */ size: number }
@@ -66,6 +68,7 @@ export interface FakeTexture extends FakeObject {
   descriptor: GPUTextureDescriptor;
   width: number;
   height: number;
+  format: GPUTextureFormat;
   createView(view?: GPUTextureViewDescriptor): GPUTextureView & { texture: FakeTexture; view: GPUTextureViewDescriptor | undefined };
 }
 
@@ -226,15 +229,20 @@ export function recordingDevice(): FakeGpuRecorder {
     }
   };
 
-  const makePass = (kind: 'compute' | 'render', encoderLabel: string | undefined) => ({
-    setPipeline: () => undefined,
-    setBindGroup: (index: number, bindGroup: unknown, dynamicOffsets?: number[]) => {
-      log.push({ t: 'bind', pass: kind, group: index, dynamic: dynamicOffsets?.[0], bindGroup });
-    },
-    dispatchWorkgroups: (x: number, y = 1) => log.push({ t: 'dispatch', encoder: encoderLabel, x, y }),
-    draw: (count: number) => log.push({ t: 'draw', count }),
-    end: () => undefined,
-  });
+  const makePass = (kind: 'compute' | 'render', encoderLabel: string | undefined) => {
+    let pipeline: unknown;
+    return {
+      setPipeline: (bound: unknown) => {
+        pipeline = bound;
+      },
+      setBindGroup: (index: number, bindGroup: unknown, dynamicOffsets?: number[]) => {
+        log.push({ t: 'bind', pass: kind, group: index, dynamic: dynamicOffsets?.[0], bindGroup });
+      },
+      dispatchWorkgroups: (x: number, y = 1) => log.push({ t: 'dispatch', encoder: encoderLabel, x, y }),
+      draw: (count: number) => log.push({ t: 'draw', count, pipeline }),
+      end: () => undefined,
+    };
+  };
 
   const device = {
     features,
@@ -255,6 +263,7 @@ export function recordingDevice(): FakeGpuRecorder {
       const size = descriptor.size as GPUExtent3DDict;
       texture.width = size.width ?? 0;
       texture.height = size.height ?? 0;
+      texture.format = descriptor.format;
       texture.createView = (view?: GPUTextureViewDescriptor) =>
         ({ texture, view }) as unknown as GPUTextureView & { texture: FakeTexture; view: GPUTextureViewDescriptor | undefined };
       textures.push(texture);
@@ -296,7 +305,10 @@ export function recordingDevice(): FakeGpuRecorder {
       const encoderLabel = descriptor?.label;
       return {
         beginComputePass: () => makePass('compute', encoderLabel),
-        beginRenderPass: () => makePass('render', encoderLabel),
+        beginRenderPass: (descriptor: GPURenderPassDescriptor) => {
+          log.push({ t: 'renderPass', encoder: encoderLabel, descriptor });
+          return makePass('render', encoderLabel);
+        },
         copyTextureToBuffer: (from: { texture?: unknown } | undefined) => log.push({ t: 'copy', texture: from?.texture }),
         copyTextureToTexture: (from: { texture?: unknown } | undefined, to: { texture?: unknown } | undefined) =>
           log.push({ t: 'copyTexture', encoder: encoderLabel, from: from?.texture, to: to?.texture }),
@@ -306,11 +318,11 @@ export function recordingDevice(): FakeGpuRecorder {
       };
     },
     queue: {
-      writeBuffer: (_buffer: unknown, offset: number, data: ArrayBufferView | ArrayBuffer, dataOffset?: number, size?: number) => {
+      writeBuffer: (buffer: unknown, offset: number, data: ArrayBufferView | ArrayBuffer, dataOffset?: number, size?: number) => {
         const view = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
         const start = dataOffset ?? 0;
-        const head = view.slice(start, start + Math.min(32, size ?? view.byteLength - start));
-        log.push({ t: 'write', offset, head });
+        const head = view.slice(start, start + Math.min(256, size ?? view.byteLength - start));
+        log.push({ t: 'write', offset, head, buffer });
       },
       writeTexture: () => undefined,
       copyExternalImageToTexture: (_src: unknown, dest: { texture?: FakeTexture }) => log.push({ t: 'externalCopy', label: dest.texture?.descriptor }),
@@ -395,6 +407,62 @@ export function withOwnedDevice(run: (owned: { destroyed: number }) => Promise<v
   return run(owned).finally(() => {
     Object.defineProperty(navigator, 'gpu', { configurable: true, value: undefined });
   });
+}
+
+/** A tracked fake texture of `format` with `layers` array layers (64×32). */
+export function fakeTexture(recorder: FakeGpuRecorder, label: string, format: GPUTextureFormat, layers = 1): FakeTexture {
+  return recorder.device.createTexture({
+    label,
+    size: { width: 64, height: 32, depthOrArrayLayers: layers },
+    format,
+    usage: 0,
+  }) as unknown as FakeTexture;
+}
+
+/**
+ * A GpuBake with only what the finishing stages touch: a 64×32 atlas of
+ * `atlasSlices` slices, an empty acceleration structure (tests fill in the
+ * per-slice counts) and a Params ring of `ringSlots` slots (default 2: small
+ * enough to prove the stages mark it synced and batch by its capacity).
+ */
+export function fakeGpuBake(
+  recorder: FakeGpuRecorder,
+  atlasSize: [number, number],
+  atlasSlices: number,
+  ringSlots = 2,
+): { gpu: GpuBake; registry: GpuResourceRegistry } {
+  const registry = new GpuResourceRegistry(recorder.device);
+  const gpu = {
+    device: recorder.device,
+    registry,
+    atlasSize,
+    atlasSlices,
+    accel: { sliceSeamCount: [], sliceTriangleCount: [] } as unknown as GpuBake['accel'],
+    bakeParameters: {} as GpuBakeParameters,
+    albedoTex: fakeTexture(recorder, 'albedo', 'rgba8unorm'),
+    emissionTex: fakeTexture(recorder, 'emission', 'rgba16float'),
+    baseLayout: {} as GPUBindGroupLayout,
+    baseBindGroup: {} as GPUBindGroup,
+    ring: new ParamsRing(recorder.device, ringSlots, registry),
+    paramsLayout: {} as GPUBindGroupLayout,
+    paramsBindGroup: {} as GPUBindGroup,
+    clusterAabbOffsetU32: 40,
+  } as unknown as GpuBake;
+  return { gpu, registry };
+}
+
+/** The texture behind a bind-group entry of a recorded descriptor (`index`-th bind group with that label). */
+export function entryTexture(recorder: FakeGpuRecorder, label: string, index: number, binding: number): FakeTexture {
+  const descriptor = recorder.bindGroups.filter((b) => b.label === label)[index]!;
+  const resource = [...descriptor.entries].find((e) => e.binding === binding)!.resource as unknown as { texture: FakeTexture };
+  return resource.texture;
+}
+
+/** The buffer behind a bind-group entry of a recorded descriptor. */
+export function entryBuffer(recorder: FakeGpuRecorder, label: string, index: number, binding: number): FakeBuffer {
+  const descriptor = recorder.bindGroups.filter((b) => b.label === label)[index]!;
+  const resource = [...descriptor.entries].find((e) => e.binding === binding)!.resource as unknown as { buffer: FakeBuffer };
+  return resource.buffer;
 }
 
 /** Replace the acceleration-structure worker with an inline build (same port, main thread). */

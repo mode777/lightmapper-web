@@ -28,6 +28,7 @@ export const STRUCT_SIZES = {
   bakeParameters: 128,
   params: 32,
   rasterPushConstant: 64,
+  rasterSeamsPushConstant: 32,
   denoiseParams: 32,
 } as const;
 
@@ -147,6 +148,22 @@ export interface GpuRasterPushConstant {
   bias: number; // f32
   gridSize: Vec3; // i32 × 3
   pad2: number; // u32
+}
+
+/**
+ * Mirrors the `Params` uniform buffer (dynamic offset, group 2 binding 0) of
+ * the seam-blend passes — the GLSL push constant of `lm_blendseams.glsl`
+ * (std430, 32 bytes), byte-identical to C++ `RasterSeamsPushConstant`
+ * (lightmapper_rd.h). `debug` is the C++ `uint32_t debug` (GLSL: `bool`);
+ * WGSL has no bool in uniform buffers, so the kernel reads it as u32.
+ */
+export interface GpuRasterSeamsPushConstant {
+  baseIndex: number; // u32 — first seam (lines) or triangle (triangles) of the draw
+  slice: number; // u32 — atlas layer (with SH lightmaps: 4 × slice + sublayer)
+  uvOffset: Vec2; // f32 × 2
+  debug: number; // u32 — 0: blend, 1: paint the debug swatch
+  blend: number; // f32 — the source alpha of the blend
+  pad: [number, number]; // u32 × 2
 }
 
 /** Mirrors the `DenoiseParams` uniform (32 bytes). */
@@ -286,6 +303,21 @@ export function writeRasterPushConstant(view: DataView, o: number, p: GpuRasterP
   view.setInt32(o + 52, p.gridSize[1], true);
   view.setInt32(o + 56, p.gridSize[2], true);
   view.setUint32(o + 60, p.pad2, true);
+}
+
+/**
+ * Mirrors the lm_blendseams.glsl push constant (std430, 32 bytes —
+ * docs/DESIGN.md §4.9: u32@0, u32@4, f32×2@8, u32@16, f32@20, u32×2@24).
+ */
+export function writeRasterSeamsPushConstant(view: DataView, o: number, p: GpuRasterSeamsPushConstant): void {
+  view.setUint32(o + 0, p.baseIndex, true);
+  view.setUint32(o + 4, p.slice, true);
+  view.setFloat32(o + 8, p.uvOffset[0], true);
+  view.setFloat32(o + 12, p.uvOffset[1], true);
+  view.setUint32(o + 16, p.debug, true);
+  view.setFloat32(o + 20, p.blend, true);
+  view.setUint32(o + 24, p.pad[0], true);
+  view.setUint32(o + 28, p.pad[1], true);
 }
 
 export function writeDenoiseParams(view: DataView, o: number, p: GpuDenoiseParams): void {
