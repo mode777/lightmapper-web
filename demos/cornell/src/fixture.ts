@@ -11,6 +11,11 @@
  * lightmapper rasterizes unculled, but the winding still decides
  * `face_normal` — the un-occlusion tangent frame and bias direction — so it
  * has to agree with the vertex normals.
+ *
+ * `fixtureScene()` is the golden-comparison scene — keep it frozen.
+ * `finishingScene()` (M5) is the fixture plus what its finishing passes need
+ * to show: a platform with seams, and on request a dynamic light for the
+ * shadowmask.
  */
 
 import { BakeScene } from '@lightmapper/core';
@@ -229,5 +234,69 @@ export function fixtureScene(): BakeScene {
   // Light probes on a lattice around the geometry (consumed from M4 on).
   scene.generateProbes(PROBE_SUBDIV);
 
+  return scene;
+}
+
+/** The M5 platform's footprint on the floor (x/z center and half-extent). */
+export const PLATFORM = { cx: 0, cz: 0.1, hx: 0.5, hz: 0.5 } as const;
+
+/**
+ * A low platform of four coplanar quads on the room floor, each mapped to
+ * its own chart of a 2×2 grid — the demo's seams. The fixture has none: its
+ * meshes are separate objects (seams are found within one mesh), its boxes'
+ * faces meet with different normals, and charts that touch in the atlas
+ * share their UV edge ("seam shared UV space, no need to blend"). Four
+ * quads that share position AND normal along their edges while their charts
+ * have a gap do make seams — four of them, along the platform's cross.
+ */
+export function seamedPlatform(): { positions: Float32Array; uv2: Float32Array } {
+  const { cx, cz, hx, hz } = PLATFORM;
+  const mesh = { positions: [] as number[], uv2: [] as number[] };
+  for (let col = 0; col < 2; col++) {
+    for (let row = 0; row < 2; row++) {
+      // floor (−y face): inward +y — u = +x, v = −z. Two centimetres up, so
+      // it is its own surface on the floor.
+      const x0 = cx + (col === 0 ? -hx : 0);
+      const x1 = cx + (col === 0 ? 0 : hx);
+      const z0 = cz + (row === 0 ? -hz : 0);
+      const z1 = cz + (row === 0 ? 0 : hz);
+      pushQuad(mesh, [[x0, 0.02, z1], [x1, 0.02, z1], [x1, 0.02, z0], [x0, 0.02, z0]], {
+        u0: col / 2 + 0.02,
+        u1: (col + 1) / 2 - 0.02,
+        v0: row / 2 + 0.02,
+        v1: (row + 1) / 2 - 0.02,
+      });
+    }
+  }
+  return {
+    positions: new Float32Array(mesh.positions),
+    uv2: new Float32Array(mesh.uv2),
+  };
+}
+
+export interface FinishingSceneOptions {
+  /** Add the seamed platform — the mesh the seam blend has work on. Default false. */
+  seams?: boolean;
+  /**
+   * Add a directional light whose bake mode is *dynamic* — the kind a
+   * shadowmask is baked from (a static one disables it, with a warning).
+   * Default false.
+   */
+  dynamicLight?: boolean;
+}
+
+/** The M5 scene: the fixture, plus a seamed platform and/or a dynamic light. */
+export function finishingScene(options: FinishingSceneOptions = {}): BakeScene {
+  const scene = fixtureScene();
+  if (options.seams === true) {
+    scene.addMesh({
+      lightmapSizeHint: [128, 128],
+      material: { baseColor: [0.82, 0.78, 0.52] },
+      ...seamedPlatform(),
+    });
+  }
+  if (options.dynamicLight === true) {
+    scene.addDirectionalLight({ direction: [-0.5, -1, 0.35], color: [0.9, 0.95, 1], energy: 0.6, angularSizeDeg: 4, static: false });
+  }
   return scene;
 }

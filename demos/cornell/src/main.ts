@@ -10,22 +10,33 @@
  * "Run M4 stage" continues with the secondary kernel (path-traced bounces,
  * region × ray chunks) and the light-probe kernel, and shows the indirect
  * light on its own, the baked lightmap and the probes as a top-down map.
- * Denoising and seam blending follow in M5; the full Cornell bake lands in M6.
+ * "Run M5 stage" runs the whole bake through the finishing passes — JNLM
+ * denoiser, dilate, seam blend — and shows the finished lightmap next to
+ * the un-finished one, with tone-mapped PNG and rgbah downloads, and loads
+ * PNG exports of a native Godot bake beside ours (difference view); the
+ * full Cornell bake UI lands in M6.
  */
 
 import {
+  NATIVE_DIFFERENCE_GAIN,
   BakeScene,
   QUALITY_RAY_COUNT,
   bakeDirectLight,
   bakeGBuffer,
   bakeIndirectLight,
+  bakeLightmap,
+  compareWithNative,
   drawRgba8ToCanvas,
   f16ToF32,
   indirectLightToPreview,
+  lightExportToPreview,
   lightStats,
+  lightToPngBlob,
   lightToPreview,
   normalToPreview,
   positionToPreview,
+  shadowmaskToPngBlob,
+  shadowmaskToPreview,
   unoccludeToPreview,
   type BakeDirectLightOptions,
   type BakeDirectLightResult,
@@ -33,9 +44,12 @@ import {
   type BakeGBufferResult,
   type BakeIndirectLightOptions,
   type BakeIndirectLightResult,
+  type BakeLightmapOptions,
+  type BakeLightmapResult,
   type BakeQuality,
+  type Rgba8Image,
 } from '@lightmapper/core';
-import { fixtureScene } from './fixture.js';
+import { finishingScene, fixtureScene } from './fixture.js';
 import { PROBE_DIRECTIONS, drawProbeLayer, groupProbesByY, probeAt, probeRadiance, type ProbeDirectionKey } from './probes.js';
 
 let webgpuDevice: GPUDevice | null = null;
@@ -56,6 +70,8 @@ let webgpuDevice: GPUDevice | null = null;
     bakeIndirectLight(scene, { device: webgpuDevice ?? undefined, ...options }),
   bakeGBuffer: (scene: BakeScene, options: Omit<BakeGBufferOptions, 'device'> = {}) =>
     bakeGBuffer(scene, { device: webgpuDevice ?? undefined, ...options }),
+  bakeLightmap: (scene: BakeScene, options: Omit<BakeLightmapOptions, 'device'> = {}) =>
+    bakeLightmap(scene, { device: webgpuDevice ?? undefined, ...options }),
 };
 
 const ERROR_MESSAGES: Record<string, string> = {
@@ -133,12 +149,13 @@ async function runProbe(): Promise<void> {
     return;
   }
   webgpuDevice = device;
-  for (const id of ['run-m2', 'run-m3', 'run-m4']) {
+  for (const id of ['run-m2', 'run-m3', 'run-m4', 'run-m5']) {
     document.getElementById(id)?.removeAttribute('disabled');
   }
   setText('m2-status', 'Ready — click Run M2 stage.');
   setText('m3-status', 'Ready — click Run M3 stage.');
   setText('m4-status', 'Ready — click Run M4 stage.');
+  setText('m5-status', 'Ready — click Run M5 stage.');
 
   const info = adapter.info;
   const limits = device.limits;
@@ -216,6 +233,37 @@ function addSliceView(
   container.append(block);
 }
 
+/** A row of small download buttons under a slice's views. */
+function addDownloadRow(container: HTMLElement, actions: Array<{ label: string; save: () => Promise<void> }>): void {
+  const row = document.createElement('div');
+  row.className = 'download-row';
+  for (const { label, save } of actions) {
+    const button = document.createElement('button');
+    button.className = 'stage-button secondary small';
+    button.textContent = label;
+    button.addEventListener('click', () => {
+      button.setAttribute('disabled', 'true');
+      void save()
+        .catch((error: unknown) => {
+          console.error('download failed', error);
+        })
+        .finally(() => button.removeAttribute('disabled'));
+    });
+    row.append(button);
+  }
+  container.append(row);
+}
+
+/** Offer a blob to the browser as a download. */
+function downloadBlob(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.click();
+  setTimeout(() => URL.revokeObjectURL(url), 30_000);
+}
+
 interface StageUi {
   output: HTMLElement;
   status: HTMLElement;
@@ -223,7 +271,7 @@ interface StageUi {
   cancelButton?: HTMLButtonElement;
 }
 
-function stageUi(stage: 'm2' | 'm3' | 'm4'): StageUi | null {
+function stageUi(stage: 'm2' | 'm3' | 'm4' | 'm5'): StageUi | null {
   const output = document.getElementById(`${stage}-output`);
   const status = document.getElementById(`${stage}-status`);
   const button = document.getElementById(`run-${stage}`) as HTMLButtonElement | null;
@@ -320,7 +368,7 @@ type DirectLightSuccess = Extract<BakeDirectLightResult, { ok: true }>;
 let lastDirectLight: DirectLightSuccess | null = null;
 
 /** The quality preset selected for a stage's `<select id="{stage}-quality">` (default medium). */
-function stageQuality(stage: 'm3' | 'm4'): BakeQuality {
+function stageQuality(stage: 'm3' | 'm4' | 'm5'): BakeQuality {
   const select = document.getElementById(`${stage}-quality`) as HTMLSelectElement | null;
   const value = select?.value ?? 'medium';
   return value in QUALITY_RAY_COUNT ? (value as BakeQuality) : 'medium';
@@ -563,11 +611,237 @@ async function runM4Stage(): Promise<void> {
 }
 
 /* ------------------------------------------------------------------ */
+/* M5 stage runner                                                     */
+/* ------------------------------------------------------------------ */
+
+/** The success variant of the bake result (the readbacks). */
+type LightmapSuccess = Extract<BakeLightmapResult, { ok: true }>;
+/** The last successful bake's readbacks — they outlive `destroy()` and feed the live display controls. */
+let lastLightmap: LightmapSuccess | null = null;
+let cancelM5 = false;
+
+function m5Checked(id: string): boolean {
+  return (document.getElementById(id) as HTMLInputElement | null)?.checked ?? false;
+}
+
+function m5Exposure(): number {
+  return Number((document.getElementById('m5-exposure') as HTMLInputElement | null)?.value ?? 4);
+}
+
+function m5Bounces(): number {
+  const input = document.getElementById('m5-bounces') as HTMLInputElement | null;
+  const value = Number(input?.value ?? 3);
+  return Number.isInteger(value) && value >= 0 && value <= 16 ? value : 3;
+}
+
+/** A native export loaded beside the last bake. */
+interface NativeExport {
+  name: string;
+  bitmap: ImageBitmap;
+}
+
+/**
+ * Native exports of the same scene, in atlas-slice order: the file at
+ * position s is shown beside slice s of the current or the next bake whose
+ * atlas has its size; the exposure slider re-renders them with it.
+ */
+let nativeBakes: Array<NativeExport | undefined> = [];
+/** The bytes of each loaded bitmap — decoding is the expensive part. */
+const nativeBytes = new Map<ImageBitmap, Rgba8Image>();
+
+function nativeStatus(text: string): void {
+  const el = document.getElementById('m5-native-status');
+  if (el) el.textContent = text;
+}
+
+/** The bytes of an image as its file stores them (no colour conversion, no premultiplication). */
+function rgba8Of(bitmap: ImageBitmap): Rgba8Image {
+  let bytes = nativeBytes.get(bitmap);
+  if (bytes === undefined) {
+    const canvas = document.createElement('canvas');
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) throw new Error('2D canvas context unavailable');
+    ctx.drawImage(bitmap, 0, 0);
+    const data = ctx.getImageData(0, 0, bitmap.width, bitmap.height).data;
+    bytes = { width: bitmap.width, height: bitmap.height, data: new Uint8Array(data.buffer as ArrayBuffer) };
+    nativeBytes.set(bitmap, bytes);
+  }
+  return bytes;
+}
+
+/** Load the chosen files as native exports and show them beside the last bake (or the next one). */
+async function onNativeFiles(): Promise<void> {
+  const input = document.getElementById('m5-native') as HTMLInputElement | null;
+  const files = input?.files ? Array.from(input.files) : [];
+  for (const export_ of nativeBakes) export_?.bitmap.close();
+  nativeBakes = [];
+  const problems: string[] = [];
+  for (const [i, file] of files.entries()) {
+    try {
+      const bitmap = await createImageBitmap(file, { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+      nativeBytes.delete(bitmap);
+      nativeBakes[i] = { name: file.name, bitmap };
+    } catch (error) {
+      problems.push(`${file.name}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  const loaded = nativeBakes.filter((export_): export_ is NativeExport => export_ !== undefined).length;
+  const result = lastLightmap;
+  nativeStatus(
+    problems.length > 0
+      ? problems.join(' · ')
+      : loaded === 0
+        ? ''
+        : result === null
+          ? `${loaded} native export(s) loaded — they will be shown beside the next bake.`
+          : `${loaded} native export(s) loaded, shown beside ours.`,
+  );
+  const ui = stageUi('m5');
+  if (result && ui) renderM5(ui, result, m5Exposure());
+}
+
+/** Draw every atlas slice: the un-finished lightmap next to the finished one, the shadowmask if any, and downloads. */
+function renderM5(ui: StageUi, result: LightmapSuccess, exposure: number): void {
+  ui.output.textContent = '';
+  for (const warning of result.warnings) {
+    const note = document.createElement('p');
+    note.className = 'hint status-warn';
+    note.textContent = `Warning: ${warning}`;
+    ui.output.append(note);
+  }
+  const f = (v: number) => v.toFixed(2);
+  for (let slice = 0; slice < result.atlasSlices; slice++) {
+    const raw = lightStats(result.rawLightmap[slice]!);
+    const finished = lightStats(result.lightmap[slice]!);
+    const heading = document.createElement('h3');
+    heading.textContent =
+      `Atlas slice ${slice} — lit ${(finished.lit * 100).toFixed(1)}% of the atlas, mean raw ${f(raw.mean)} → finished ${f(finished.mean)} (HDR), ` +
+      `NaN texels raw ${raw.nan} / finished ${finished.nan}`;
+    heading.className = raw.nan + finished.nan > 0 ? 'status-err' : '';
+    ui.output.append(heading);
+    const row = document.createElement('div');
+    row.className = 'slice-row';
+    addSliceView(row, `un-finished lightmap (direct + bounces) — 1 − e^(−x·${exposure.toFixed(1)})`, lightToPreview(result.rawLightmap[slice]!, exposure));
+    addSliceView(row, `finished lightmap (denoised, dilated, seams blended) — 1 − e^(−x·${exposure.toFixed(1)})`, lightToPreview(result.lightmap[slice]!, exposure));
+    if (result.shadowmasks !== null) {
+      addSliceView(row, 'shadowmask of the dynamic light (r8: black = shadowed, white = lit)', shadowmaskToPreview(result.shadowmasks[slice]!));
+    }
+    ui.output.append(row);
+    // Beside a native export of the same slice: both clipped to 0–1 as an
+    // 8-bit export clips them, then their difference.
+    const native = nativeBakes[slice];
+    if (native !== undefined && (native.bitmap.width !== result.atlasSize[0] || native.bitmap.height !== result.atlasSize[1])) {
+      const note = document.createElement('p');
+      note.className = 'hint status-warn';
+      note.textContent =
+        `“${native.name}” is ${native.bitmap.width}×${native.bitmap.height}, the atlas is ` +
+        `${result.atlasSize[0]}×${result.atlasSize[1]} — not compared.`;
+      ui.output.append(note);
+    } else if (native !== undefined) {
+      const comparison = compareWithNative(result.lightmap[slice]!, rgba8Of(native.bitmap));
+      const compareRow = document.createElement('div');
+      compareRow.className = 'slice-row';
+      addSliceView(compareRow, `native bake “${native.name}” (8-bit export, linear 0–1) — 1 − e^(−x·${exposure.toFixed(1)})`, lightExportToPreview(rgba8Of(native.bitmap), exposure));
+      addSliceView(compareRow, 'ours, clipped to 0–1 like an 8-bit export — the same view', lightExportToPreview(comparison.clipped, exposure));
+      addSliceView(compareRow, `|ours − native| × ${NATIVE_DIFFERENCE_GAIN} (black = equal)`, comparison.difference);
+      ui.output.append(compareRow);
+      const stats = document.createElement('p');
+      stats.className = 'hint';
+      stats.textContent =
+        `Against “${native.name}”: mean |Δ| ${comparison.meanAbs.toFixed(2)} / 255 over ${comparison.litTexels} lit texels, ` +
+        `largest ${comparison.maxAbs} / 255. Everything above 1.0 is clipped on both sides.`;
+      ui.output.append(stats);
+    }
+    addDownloadRow(ui.output, [
+      {
+        label: `Download slice ${slice}: PNG (tone-mapped, exposure ${exposure.toFixed(1)})`,
+        save: async () => downloadBlob(await lightToPngBlob(result.lightmap[slice]!, exposure), `lightmap-slice${slice}-exposure${exposure.toFixed(1)}.png`),
+      },
+      {
+        label: `Download slice ${slice}: rgbah (.bin, HDR half floats)`,
+        save: async () => downloadBlob(new Blob([result.lightmap[slice]!.data], { type: 'application/octet-stream' }), `lightmap-slice${slice}-rgbah.bin`),
+      },
+      ...(result.shadowmasks === null
+        ? []
+        : [
+            {
+              label: `Download shadowmask ${slice}: PNG`,
+              save: async () => downloadBlob(await shadowmaskToPngBlob(result.shadowmasks![slice]!), `shadowmask-slice${slice}.png`),
+            },
+          ]),
+    ]);
+  }
+}
+
+async function runM5Stage(): Promise<void> {
+  const ui = stageUi('m5');
+  if (!ui) return;
+  ui.button.setAttribute('disabled', 'true');
+  ui.cancelButton?.removeAttribute('disabled');
+  ui.output.textContent = '';
+  ui.status.textContent = 'Baking the lightmap (all passes)…';
+  cancelM5 = false;
+  lastLightmap = null;
+
+  const exposure = m5Exposure();
+  const quality = stageQuality('m5');
+  const bounces = m5Bounces();
+  const denoise = m5Checked('m5-denoise');
+  const shadowmask = m5Checked('m5-shadowmask');
+
+  const t0 = performance.now();
+  try {
+    const result: BakeLightmapResult = await bakeLightmap(finishingScene({ seams: m5Checked('m5-seams'), dynamicLight: shadowmask }), {
+      device: webgpuDevice ?? undefined,
+      atlasMaxSize: 1024,
+      bias: 0.01,
+      denoise: denoise ? { strength: 1, range: 8 } : null,
+      quality,
+      bounces,
+      bakeShadowmask: shadowmask,
+      blendSeamsDebug: m5Checked('m5-debug'),
+      onProgress: (fraction, message) => {
+        ui.status.textContent = `${message} (${Math.round(fraction * 100)}%)`;
+        return !cancelM5; // cooperative cancel at the next region / slice boundary
+      },
+    });
+
+    if (!result.ok) {
+      reportFailure(ui, result);
+      return;
+    }
+
+    const ms = Math.round(performance.now() - t0);
+    // Debug hook for tools/verify-demo-remote.py. Harmless otherwise.
+    (window as unknown as { __lightmapperLastLightmap: BakeLightmapResult }).__lightmapperLastLightmap = result;
+    result.destroy(); // readbacks stay valid; free the GPU side
+    const probeCount = result.probes === null ? 0 : result.probes.positions.length / 3;
+    ui.status.innerHTML =
+      `<span class="status-ok">Lightmap baked in ${ms} ms.</span> ` +
+      `Atlas ${result.atlasSize[0]}×${result.atlasSize[1]} × ${result.atlasSlices} slice(s), ` +
+      `${result.rayCount} rays per texel, ${bounces} bounce(s), denoiser ${denoise ? 'on' : 'off'}; ` +
+      `${probeCount} light probes × ${result.probeRayCount} rays` +
+      (result.shadowmasks === null ? '' : ', shadowmask baked') +
+      (result.warnings.length > 0 ? `, ${result.warnings.length} warning(s)` : '') +
+      '.';
+    lastLightmap = result;
+    renderM5(ui, result, exposure);
+  } catch (error) {
+    reportThrow(ui, error);
+  } finally {
+    ui.button.removeAttribute('disabled');
+    ui.cancelButton?.setAttribute('disabled', 'true');
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Wiring                                                              */
 /* ------------------------------------------------------------------ */
 
-function wireRunner(stage: 'm2' | 'm3' | 'm4'): void {
-  const run = stage === 'm2' ? runM2Stage : stage === 'm3' ? runM3Stage : runM4Stage;
+function wireRunner(stage: 'm2' | 'm3' | 'm4' | 'm5'): void {
+  const run = stage === 'm2' ? runM2Stage : stage === 'm3' ? runM3Stage : stage === 'm4' ? runM4Stage : runM5Stage;
   document.getElementById(`run-${stage}`)?.addEventListener('click', () => void run());
   if (stage === 'm3') {
     document.getElementById('cancel-m3')?.addEventListener('click', () => {
@@ -615,7 +889,32 @@ function wireRunner(stage: 'm2' | 'm3' | 'm4'): void {
       if (out) out.textContent = Number(exposure.value).toFixed(1);
     });
   }
+  if (stage === 'm5') {
+    document.getElementById('cancel-m5')?.addEventListener('click', () => {
+      cancelM5 = true;
+      const status = document.getElementById('m5-status');
+      if (status) status.textContent = 'Cancelling at the next region or slice boundary…';
+    });
+    // Exposure is a display setting: re-tone-map the last bake's readbacks
+    // instead of baking again (coalesced to one render per animation frame).
+    document.getElementById('m5-native')?.addEventListener('change', () => void onNativeFiles());
+    const exposure = document.getElementById('m5-exposure') as HTMLInputElement | null;
+    exposure?.addEventListener('input', () => {
+      const out = document.getElementById('m5-exposure-out');
+      if (out) out.textContent = Number(exposure.value).toFixed(1);
+      if (m5FrameRequested) return;
+      m5FrameRequested = true;
+      requestAnimationFrame(() => {
+        m5FrameRequested = false;
+        const result = lastLightmap;
+        const ui = stageUi('m5');
+        if (result && ui) renderM5(ui, result, m5Exposure());
+      });
+    });
+  }
 }
+
+let m5FrameRequested = false;
 
 let m4FrameRequested = false;
 function renderM4Coalesced(): void {
@@ -631,15 +930,16 @@ function renderM4Coalesced(): void {
 /**
  * Headless verification hook (tools/verify-demo-remote.py): `?autorun`
  * runs the M2 stage, `?autorun=m3` the M3 stage, `?autorun=m4` the M4
- * stage, as soon as the capability probe has a device (software-WebGPU
- * verification box). `quality=low|…` picks the ray-count preset and
- * `bounces=N` the M4 bounce count.
+ * stage, `?autorun=m5` the M5 stage, as soon as the capability probe has a
+ * device (software-WebGPU verification box). `quality=low|…` picks the
+ * ray-count preset and `bounces=N` the bounce count; the M5 checkboxes
+ * follow `denoise=0|1`, `seams=0|1`, `shadowmask=0|1` and `debug=0|1`.
  */
-function autorunStage(): 'm2' | 'm3' | 'm4' | null {
+function autorunStage(): 'm2' | 'm3' | 'm4' | 'm5' | null {
   if (typeof location === 'undefined') return null;
   const match = /[?&]autorun(?:=([^&]*))?/.exec(location.search);
   if (match === null) return null;
-  return match[1] === 'm3' ? 'm3' : match[1] === 'm4' ? 'm4' : 'm2';
+  return match[1] === 'm3' ? 'm3' : match[1] === 'm4' ? 'm4' : match[1] === 'm5' ? 'm5' : 'm2';
 }
 
 function wireAutorun(): void {
@@ -651,15 +951,22 @@ function wireAutorun(): void {
     const select = document.getElementById(`${stage}-quality`) as HTMLSelectElement | null;
     if (select) select.value = quality;
   }
-  if (stage === 'm4') {
-    const bounces = document.getElementById('m4-bounces') as HTMLInputElement | null;
-    const bouncesOut = document.getElementById('m4-bounces-out');
+  if (stage === 'm4' || stage === 'm5') {
+    const bounces = document.getElementById(`${stage}-bounces`) as HTMLInputElement | null;
+    const bouncesOut = document.getElementById(`${stage}-bounces-out`);
     if (bounces && bouncesOut && params.get('bounces') !== null) {
       bounces.value = params.get('bounces')!;
       bouncesOut.textContent = bounces.value;
     }
   }
-  const run = stage === 'm2' ? runM2Stage : stage === 'm3' ? runM3Stage : runM4Stage;
+  if (stage === 'm5') {
+    for (const name of ['denoise', 'seams', 'shadowmask', 'debug']) {
+      const value = params.get(name);
+      const box = document.getElementById(`m5-${name}`) as HTMLInputElement | null;
+      if (box && value !== null) box.checked = value === '1';
+    }
+  }
+  const run = stage === 'm2' ? runM2Stage : stage === 'm3' ? runM3Stage : stage === 'm4' ? runM4Stage : runM5Stage;
   const tryRun = (attempt: number): void => {
     if (webgpuDevice !== null) {
       void run();
@@ -674,4 +981,5 @@ void runProbe();
 wireRunner('m2');
 wireRunner('m3');
 wireRunner('m4');
+wireRunner('m5');
 wireAutorun();

@@ -6,7 +6,7 @@ import {
   f32ToF16,
   f16ToF32,
 } from '@lightmapper/core';
-import { fixtureScene } from '../src/fixture.js';
+import { finishingScene, fixtureScene } from '../src/fixture.js';
 
 /**
  * End-to-end CPU pipeline check for the demo fixture (everything before the
@@ -67,6 +67,39 @@ describe('demo fixture — CPU pipeline', () => {
     expect(accel.sliceTriangleCount.reduce((a, b) => a + b, 0)).toBe(48);
     expect(accel.vertices.byteLength % 32).toBe(0);
     expect(accel.grid.some((v) => v !== 0)).toBe(true);
+  });
+
+  it('the M5 platform brings four seams, and the fixture alone has none', () => {
+    const accelOf = (scene: ReturnType<typeof fixtureScene>) => {
+      const meshes = scene.resolveMeshes();
+      const images = meshes.map((mesh) => ({ width: mesh.lightmapSizeHint?.[0] ?? 64, height: mesh.lightmapSizeHint?.[1] ?? 64 }));
+      const layout = blitMeshesIntoAtlas(images, { maxTextureSize: 1024, deviceMaxTextureSize: 8192, denoiserRange: 8, supersamplingFactor: 1 });
+      if (!layout.ok) throw new Error('atlas layout failed');
+      return createAccelerationStructures(
+        meshes.map((mesh, i) => ({
+          positions: mesh.positions,
+          normals: mesh.normals,
+          uv2: mesh.uv2!,
+          lightmapSize: [images[i].width, images[i].height],
+          slice: layout.slots[i].slice,
+          offset: layout.slots[i].offset,
+          cullMode: 2,
+        })),
+        layout.atlasSize,
+        layout.atlasSlices,
+        null,
+        128,
+      );
+    };
+    // No seams in the fixture (separate meshes, flat boxes, touching charts).
+    expect(accelOf(fixtureScene()).sliceSeamCount.reduce((a, b) => a + b, 0)).toBe(0);
+    // The platform's cross: four seams, all in its own slice, and nothing else.
+    const scene = finishingScene({ seams: true, dynamicLight: true });
+    expect(scene.meshes.length).toBe(10);
+    expect(scene.lights.length).toBe(3);
+    const accel = accelOf(scene);
+    expect(accel.sliceSeamCount.reduce((a, b) => a + b, 0)).toBe(4);
+    expect(accel.sliceTriangleCount.reduce((a, b) => a + b, 0)).toBe(56); // 48 + 4 quads × 2
   });
 
   it('emissive panel material encodes into rgbah', () => {

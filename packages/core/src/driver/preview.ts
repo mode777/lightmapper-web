@@ -120,6 +120,33 @@ export function lightToPreview(image: ReadbackImage16F, exposure = 1): Rgba8Imag
 }
 
 /**
+ * A linear 0–1 rgba8 image — an 8-bit lightmap export — through the same
+ * tone map as the HDR views, so a native export and our clipped lightmap
+ * are shown alike.
+ */
+export function lightExportToPreview(image: Rgba8Image, exposure = 1): Rgba8Image {
+  const texels = image.width * image.height;
+  const out = new Uint8Array(texels * 4);
+  for (let i = 0; i < texels; i++) {
+    if (image.data[i * 4 + 3]! === 0) {
+      out[i * 4] = 24;
+      out[i * 4 + 1] = 24;
+      out[i * 4 + 2] = 24;
+    } else {
+      const rgb = toneMapRgb(
+        [image.data[i * 4]! / 255, image.data[i * 4 + 1]! / 255, image.data[i * 4 + 2]! / 255],
+        exposure,
+      );
+      out[i * 4] = rgb[0];
+      out[i * 4 + 1] = rgb[1];
+      out[i * 4 + 2] = rgb[2];
+    }
+    out[i * 4 + 3] = 255;
+  }
+  return { width: image.width, height: image.height, data: out };
+}
+
+/**
  * The indirect contribution of a bake, `total − direct`, as a tone-mapped
  * rgba8 view — the two lightmaps `bakeIndirectLight` returns. A texel is
  * "lit" where the total is (the direct atlas has the same coverage).

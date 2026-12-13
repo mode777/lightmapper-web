@@ -24,6 +24,7 @@ export * from './driver/error-scope.js';
 export * from './driver/gpu-bake.js';
 export * from './driver/readback.js';
 export * from './driver/preview.js';
+export * from './driver/compare.js';
 export * from './driver/stages/gbuffer.js';
 export * from './driver/stages/direct-light.js';
 export * from './driver/stages/indirect-light.js';
