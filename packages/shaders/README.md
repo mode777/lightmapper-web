@@ -25,13 +25,23 @@ See `docs/PORTING_PLAYBOOK.md` and `docs/DESIGN.md §5` for the full contract:
   (`lm_primary.wgsl`, `lm_secondary.wgsl`, `lm_unocclude.wgsl`,
   `lm_light_probes.wgsl`, `lm_dilate.wgsl`, `lm_denoise.wgsl`,
   `lm_pack_l1.wgsl`, `lm_raster.wgsl`, `lm_blendseams_*.wgsl`).
+- WGSL binds a storage texture's format into the binding's type. Where
+  Godot runs one kernel over textures of two formats (the denoise and the
+  dilate, over rgba16f lightmaps and rgba8 shadowmasks), the body lives in
+  an include and each format gets a three-line module:
+  `lm_denoise_inc.wgsl` → `lm_denoise.wgsl` + `lm_denoise_shadowmask.wgsl`,
+  `lm_dilate_inc.wgsl` → `lm_dilate.wgsl` + `lm_dilate_shadowmask.wgsl`
+  (ADR-0019).
 - Shared declarations live in include snippets — `lm_common_inc.wgsl`
   (the port of Godot's `lm_common_inc.glsl`), `lm_trace_inc.wgsl`
   (`ray_hits_triangle` / `trace_ray` traversal core + its `albedo_alpha`
   shadow-ray query), `lm_params_inc.wgsl` (the compute `Params` push
-  constant, group 2) and `lm_direct_light_inc.wgsl` (the direct-light
+  constant, group 2), `lm_direct_light_inc.wgsl` (the direct-light
   section shared by the primary, bounce and probe kernels: PCG RNG, omni
-  attenuation, Halton/Vogel disks, `trace_direct_light`). Kernels pull them
+  attenuation, Halton/Vogel disks, `trace_direct_light`),
+  `lm_dilate_inc.wgsl` (the dilate's neighbor search) and
+  `lm_denoise_inc.wgsl` (the JNLM body with its bindings and the MIT
+  attribution block). Kernels pull them
   in with `#include "name.wgsl"`, resolved **before compilation** by
   `@lightmapper/shaders` (`resolveIncludes`) and `tools/wgsl-check`
   (same-directory, include-once — the same semantics as Godot's shader
@@ -51,16 +61,18 @@ See `docs/PORTING_PLAYBOOK.md` and `docs/DESIGN.md §5` for the full contract:
 
 | Kernel | Godot source | Status |
 |---|---|---|
-| `lm_dilate.wgsl` | `lm_compute.glsl#dilate` | ✅ ported (reference example) |
+| `lm_dilate.wgsl` + `lm_dilate_shadowmask.wgsl` | `lm_compute.glsl#dilate` | ✅ ported (reference example; wired in M5) — the search is `dilate_texel` in `lm_dilate_inc.wgsl`, with the quirk that a lit texel takes its first lit neighbor too (playbook §9.11); the shadowmask twin stores rgba8unorm (ADR-0019); verified bit for bit (`--stage m5`) |
 | `lm_unocclude.wgsl` | `lm_compute.glsl#unocclude` | ✅ ported (M2) — ping-pong (sampled sources + write-only destinations; upstream's read_write rgba32f images are not portable) |
-| `lm_primary.wgsl` | `lm_compute.glsl#primary` | ✅ ported (M3) — `USE_SH_LIGHTMAPS` / `USE_SHADOWMASK` as override constants (ADR-0015); the SH variant runs end to end since M4 (`bakeDirectionalSH`), the shadowmask variant is still compiled and naga-validated only (driver support lands with M5); upstream binding 1 ("will be unused") not declared; verified analytically on software WebGPU (`tools/verify-demo-remote.py --stage m3`) |
+| `lm_primary.wgsl` | `lm_compute.glsl#primary` | ✅ ported (M3) — `USE_SH_LIGHTMAPS` / `USE_SHADOWMASK` as override constants (ADR-0015); both variants run end to end (SH since M4 with `bakeDirectionalSH`, shadowmask since M5 with `bakeShadowmask`); upstream binding 1 ("will be unused") not declared; verified analytically on software WebGPU (`tools/verify-demo-remote.py --stage m3`, the shadowmask through `--stage m5`) |
 | `lm_secondary.wgsl` | `lm_compute.glsl#secondary` | ✅ ported (M4) — ping-pong accumulation instead of a read_write rgba16f image (ADR-0018); the path loop is in `lm_indirect_light_inc.wgsl`; the panorama is a function parameter (binding 5 here, 2 in the probes kernel); verified analytically (`--stage m4`: 15 light-map checks) |
 | `lm_light_probes.wgsl` | `lm_compute.glsl#light_probes` | ✅ ported (M4) — read_write storage buffer across ray chunks (the port's one); `4 / ray_count` on the final chunk; verified analytically (`--stage m4`: 7 probe checks) |
 | `lm_pack_l1.wgsl` | `lm_compute.glsl#pack_coeffs` | ✅ ported (M4) — L1 as ratios of `8·L0` on a 0.5-centred scale; names no pipeline override constant (playbook §5.21); verified by the `shLightmaps` checks |
-| `lm_denoise.wgsl` | `lm_compute.glsl#denoise` (JNLM) | ⬜ M5 |
+| `lm_denoise.wgsl` + `lm_denoise_shadowmask.wgsl` | `lm_compute.glsl#denoise` (JNLM) | ✅ ported (M5) — verbatim in `lm_denoise_inc.wgsl`, MIT attribution block included (ADR-0010); SH's four layers in one dispatch, patch distances ×4 from L0; the shadowmask twin stores rgba8unorm (ADR-0019); names no pipeline override constant; verified against a model of the kernel — every texel to the last f16 unit at three parameter sets, one unit at most on SH lightmaps (`--stage m5`) |
 | `lm_raster.wgsl` (split pass A/B + edge expansion) | `lm_raster.glsl` | ✅ ported (M2) — flips clip-space Y (Vulkan Y-down → WebGPU Y-up) |
-| `lm_blendseams_lines.wgsl` | `lm_blendseams.glsl#lines` | ⬜ M5 |
-| `lm_blendseams_triangles.wgsl` | `lm_blendseams.glsl#triangles` | ⬜ M5 |
+| `lm_blendseams_lines.wgsl` | `lm_blendseams.glsl#lines` | ✅ ported (M5) — position from one edge of a seam + `uv_offset`, interpolated uv from the other; clip-space Y flipped; the layer read from `params.slice` (WGSL needs an integer array index); blend with alpha = `blend`, the destination alpha kept |
+| `lm_blendseams_triangles.wgsl` | `lm_blendseams.glsl#triangles` | ✅ ported (M5) — the depth mask between the line passes (`blend` 0, depth LESS); both seam passes verified on software WebGPU: with Godot's debug flag exactly the predicted 223 texels painted and 609 masked, then the blend equal to the model to the last f16 unit (`--stage m5`) |
+| `lm_dilate_inc.wgsl` (shared) | `lm_compute.glsl#dilate` search | ✅ ported (M5) — included by both dilate modules |
+| `lm_denoise_inc.wgsl` (shared) | `lm_compute.glsl#denoise` body + bindings 2–4 | ✅ ported (M5) — included by both denoise modules |
 | `lm_common_inc.wgsl` (shared) | `lm_common_inc.glsl` | ✅ ported (M2) |
 | `lm_trace_inc.wgsl` (shared) | `lm_compute.glsl` traversal core | ✅ ported (M2; `trace_ray_closest_hit_triangle_albedo_alpha` added in M3, `trace_ray_closest_hit_triangle` in M4) |
 | `lm_params_inc.wgsl` (shared) | `lm_compute.glsl` push constant | ✅ ported (M3) |
@@ -76,9 +88,12 @@ on down-facing normals, soft shadows tracing only half their rays, a NaN
 for ray counts below 32, light leaks at occluder silhouettes. From M4: a
 transparent hit does not consume a bounce and says so through unsigned
 wrap-around (`depth -= 1u`), of two coplanar faces the front one wins, and a
-path skips every surface within the bias of its already-biased origin. They
-are listed with evidence in `docs/PORTING_PLAYBOOK.md §9`; changing one
-needs an ADR.
+path skips every surface within the bias of its already-biased origin. From
+M5: the dilate replaces a lit texel with its first lit neighbor, so the
+finished lightmap is shifted one texel (`lm_dilate_inc.wgsl`); the seam
+blend's fixed blend factor and inherited half-pixel offset live in the
+driver (`stages/blendseams.ts`). They are listed with evidence in
+`docs/PORTING_PLAYBOOK.md §9`; changing one needs an ADR.
 
 Before asking for visual verification of a raster stage, run
 `python3 tools/verify-demo-remote.py` (see `docs/PORTING_PLAYBOOK.md §7`):

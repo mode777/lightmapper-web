@@ -1,6 +1,6 @@
 # Architecture
 
-*Last updated: 2026-12-06 (M4 verified on software WebGPU). Keep this document current with reality.*
+*Last updated: 2026-12-13 (M5: the finishing passes). Keep this document current with reality.*
 
 ## 1. Mission & non-goals
 
@@ -62,8 +62,8 @@ Godot 4.5's RD lightmapper for the features that matter on the web.
 
 | Package | Responsibility | Milestone |
 |---|---|---|
-| `@lightmapper/core` | Scene model, atlas packing, acceleration structure, struct packing, bake driver, GPU resource management | M1–M5 |
-| `@lightmapper/shaders` | WGSL kernels + shared struct declarations; consumed as source strings | M2 ✅ (dilate, raster, unocclude, common/trace includes) → M3 ✅ (primary; params + direct-light includes) → M4 ✅ (secondary, light probes, pack L1; indirect-light include) → M5 |
+| `@lightmapper/core` | Scene model, atlas packing, acceleration structure, struct packing, bake driver, GPU resource management | M1–M5 ✅ |
+| `@lightmapper/shaders` | WGSL kernels + shared struct declarations; consumed as source strings | M2 ✅ (dilate, raster, unocclude, common/trace includes) → M3 ✅ (primary; params + direct-light includes) → M4 ✅ (secondary, light probes, pack L1; indirect-light include) → M5 ✅ (denoise + its shadowmask twin, dilate + twin, blend-seams lines/triangles; dilate and denoise includes) |
 | `@lightmapper/unwrap` | watlas wrapper with Godot's chart/pack presets | M1 |
 | `@lightmapper/gbuffer` | Rasterizes albedo/emission-on-UV2 from glTF-ish materials (replaces Godot's `bake_render_uv2`) | M2 ✅ (minimal CPU rasterizer) |
 | `@lightmapper/io` | glTF input, rgbah/PNG/EXR output, Float16 helpers | M6 (input earlier if needed) |
@@ -86,10 +86,10 @@ Stage-by-stage mapping from Godot's `lightmapper_rd.cpp` to this repo:
 | 6 | indirect light | `lm_secondary.wgsl` + `lm_indirect_light_inc.wgsl` | compute 8×8 | ✅ M4 — one submit per ray chunk (ADR-0009); accumulation **ping-pongs** between two rgba16f textures, parity per slice (ADR-0018); env panorama as **rgba16f** (ADR-0006); SH L1 variant as override constant; reproduces the f16 chunk drift (playbook §9.7) and the double-ray-bias and coplanar-face quirks (§9.9, §9.10); verified analytically (15 light-map checks + fixture, 0 mismatches) |
 | 7 | light probes | `lm_light_probes.wgsl` | compute 64×1 | ✅ M4 — SH L2 accumulation across dispatches in a read-modify-write **storage buffer** (the port's one; 8 storage buffers per stage with the base set), `4 / ray_count` on the final chunk; verified analytically (7 probe checks + the fixture's 406 probes) |
 | 8 | pack L1 | `lm_pack_l1.wgsl` | compute 8×8 | ✅ M4 — SH mode only; into the other light texture (upstream SWAPs); names no pipeline override constant (playbook §5.21); verified by both `shLightmaps` checks |
-| 9 | JNLM denoise | `lm_denoise.wgsl` | compute 8×8 | port verbatim incl. MIT attribution block |
-| 10 | dilate | `lm_dilate.wgsl` ✅ | compute 8×8 | ported (reference kernel) |
-| 11 | seam blend | `lm_blendseams_*.wgsl` | render | line-list + triangle passes, alpha blend on rgbah |
-| 12 | readback | `core/src/driver/readback.ts` | copy | 256 B row padding, per-slice staging |
+| 9 | JNLM denoise | `core/src/driver/stages/denoise.ts` + `lm_denoise.wgsl` (+ `lm_denoise_shadowmask.wgsl`) | compute 8×8 | ✅ M5 — verbatim incl. the MIT attribution block (`lm_denoise_inc.wgsl`); region-chunked, the regions a quarter the size for SH lightmaps (all four layers of a slice in one dispatch); runs again over the shadowmasks with an **rgba8unorm** twin (ADR-0019); verified against a model of the kernel to the last f16 unit |
+| 10 | dilate | `core/src/driver/stages/dilate.ts` + `lm_dilate.wgsl` ✅ (+ `lm_dilate_shadowmask.wgsl`) | compute 8×8 | ✅ M5 — one dispatch per atlas layer (`atlas_slices × 4` with SH) in one compute list; reproduces the first-lit-neighbour shift of playbook §9.11; verified bit for bit |
+| 11 | seam blend | `core/src/driver/stages/blendseams.ts` + `lm_blendseams_{lines,triangles}.wgsl` | render | ✅ M5 — the pre-pass copy, then per layer: seam lines, the triangle depth mask, eight shifted line draws under depth LESS; blend src-alpha / one-minus-src-alpha with the alpha kept; the push constant as upstream leaves it (the mask inherits the half-pixel offset, the shifted draws blend 0.5); verified: the debug paint is exactly the predicted texels, the blend equals the model |
+| 12 | readback | `core/src/driver/readback.ts` | copy | 256 B row padding, per-slice staging; shadowmasks as r8 (the red channel) |
 
 ## 5. Execution model
 
@@ -109,6 +109,20 @@ Stage-by-stage mapping from Godot's `lightmapper_rd.cpp` to this repo:
   result-neutral: each lightmap chunk is rounded to f16 on its way into the
   accumulator and the rounding does not average out (playbook §9.7: +16 f16
   ulp at 512 rays in 128 chunks, none in a single chunk).
+- **The finishing passes swap the light pair.** After the bounce pass the
+  lightmap sits in one of the two light textures; every finishing pass of
+  Godot starts with `SWAP(light_accum_tex, light_accum_tex2)` and reads the
+  one into the other (`_denoise`, `_dilate`), or copies it across and
+  renders into it (BLEND SEAMS). The driver keeps the pair and swaps it at
+  the same points, so the finished lightmap is read back from whichever
+  texture the last swap left it in — which depends on the bounce parity and
+  on whether the denoiser ran. The shadowmask pair swaps the same way.
+- **Params-ring batching.** The dilate writes one push constant per atlas
+  layer and the seam blend up to ten per layer, all meant for one submit
+  (Godot: one compute list / one sequence of draw lists). The ring holds a
+  bounded number of writes per submit (ADR-0003), so a stage submits, awaits
+  and continues when the next layer would not fit — each layer's work is
+  independent, so the result is the same.
 - **Workers.** The acceleration-structure build is pure CPU (sorts, hashing,
   recursion) and runs in a Web Worker with transferable typed arrays. The bake
   driver stays on the main thread (it is I/O-bound around GPU submissions).
@@ -170,17 +184,30 @@ Stage-by-stage mapping from Godot's `lightmapper_rd.cpp` to this repo:
   of the shared path loop where it closes to a formula, the f16 ray-chunk
   accumulation bit for bit, and all four packed SH-lightmap layers. Every
   micro-scene also bakes its G-buffer, because each reference is evaluated
-  at the texel's *real* ray origin (playbook §9.8). All three catch silent
+  at the texel's *real* ray origin (playbook §9.8). `--stage m5`: the
+  finishing passes against a **model of each kernel**
+  (`tools/selfcheck/m5-finishing-passes.js`, `--scenes-only` for the
+  micro-scenes alone) — the dilate bit for bit, the JNLM denoiser at three
+  parameter sets and on SH lightmaps, the seam blend (with Godot's debug
+  flag the painted texels exactly, then the blend's value), and the
+  shadowmask raw, denoised, absent and duplicated; on the fixture, every
+  texel's coverage after the dilate and the smoothing. The models read what
+  the kernels read: the bake's un-finished lightmap, the albedo atlas and a
+  G-buffer bake of the same scene. All four stages catch silent
   driver/kernel regressions (WebGPU validation errors never throw). A
   passing run says the kernels equal the *math* on software WebGPU — not
   parity with a real GPU or with native Godot, which is what the goldens
   below are for. The verdict logic is unit-tested
   (`tools/selfcheck/test_verdict.py`), the M3 and M4 harnesses are executed
   against a stub bake in the unit tests (the M4 one including its fixture
-  part), and the driver's dispatch loops are tested against a recording
-  fake device that also applies WebGPU's pipeline-constant rule.
+  part), the M5 harness against a *model-consistent* stub — one that runs
+  the check's own reference models, so every micro-scene check must pass
+  against it — and the driver's dispatch loops are tested against a
+  recording fake device that also applies WebGPU's pipeline-constant rule.
 - **Golden (optional, on-GPU machines):** stage dumps compared against native
   Godot `DEBUG_TEXTURES` output — methodology in `PORTING_PLAYBOOK.md §7`.
+  None has been run yet (no GPU machine so far); the demo's M5 card can load
+  PNG exports of a native bake beside ours.
 - The SSH build/verification server available to maintainers has **no usable
   GPU**; its software WebGPU is enough for the analytic check above and for
   builds, not for timing or lighting parity (see RISKS.md R12).

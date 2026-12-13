@@ -16,7 +16,7 @@
 // the hardware converts through the view's format, so the store is quantized
 // to 8-bit unorm. WGSL binds the storage format into the binding's type, so
 // the shadowmask run is this module: the identical kernel with `dest_light`
-// declared rgba8unorm — the format the view always had.
+// declared rgba8unorm — the format the view always had (ADR-0019).
 //
 // Binding map (see docs/DESIGN.md §5) — as lm_dilate.wgsl, except:
 //     binding 0: dest_light   — texture_storage_2d_array<rgba8unorm, write>

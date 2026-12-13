@@ -3,7 +3,7 @@
 // storage format into a binding's type, and upstream runs this one kernel on
 // two different textures — the rgba16f lightmaps and the rgba8 shadowmasks —
 // so the filter lives here once and the two kernel modules only differ in
-// their `dest_light` format (DESIGN §5):
+// their `dest_light` format (DESIGN §5, ADR-0019):
 //   lm_denoise.wgsl            — dest_light: rgba16float (the lightmaps)
 //   lm_denoise_shadowmask.wgsl — dest_light: rgba8unorm (the shadowmasks)
 //

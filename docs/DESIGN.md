@@ -1,19 +1,21 @@
 # Design
 
-*Last updated: 2026-12-05 (M3). This document is the **authoritative**
+*Last updated: 2026-12-13 (M5). This document is the **authoritative**
 specification for the public API, data contracts and WGSL binding map.
 Implementation files (TS + WGSL) must stay in lock-step with it.*
 
 ## 1. Public API sketch (M1 target; refinements welcome via ADR)
 
 > **Realized so far (ADR-0017):** `bakeGBuffer(scene, options)` (M2),
-> `bakeDirectLight(scene, options)` (M3) and `bakeIndirectLight(scene,
-> options)` (M4) — one public entry point per milestone over one internal
-> pipeline; the `bake()` below is the target once the stage graph is
-> complete. All take the options that apply from the sketch (`bias`,
-> `atlasMaxSize`, `supersampling`, `denoise`, `exposureNormalization`,
-> `onProgress`, `device`) and resolve to `{ ok: false, error }` or
-> `{ ok: true, …readbacks, destroy() }`:
+> `bakeDirectLight(scene, options)` (M3), `bakeIndirectLight(scene,
+> options)` (M4) and `bakeLightmap(scene, options)` (M5) — one public entry
+> point per milestone over one internal pipeline. With M5 the stage graph is
+> complete: `bakeLightmap` runs all of it; the `bake()` below is that
+> function behind the `Lightmapper` class of the sketch, which is M6's
+> package polish (ADR-0020). All take the options that apply from the sketch
+> (`bias`, `atlasMaxSize`, `supersampling`, `denoise`,
+> `exposureNormalization`, `onProgress`, `device`) and resolve to
+> `{ ok: false, error }` or `{ ok: true, …readbacks, destroy() }`:
 >
 > ```ts
 > bakeGBuffer(scene, opts)       // → position / unocclude / normal atlases (M2)
@@ -27,6 +29,14 @@ Implementation files (TS + WGSL) must stay in lock-step with it.*
 >   //                          (4 entries per slice with bakeDirectionalSH, L1 packed)
 >   // → directLight / lightSource — the primary pass's two atlases (§6)
 >   // → probes: { positions, sh9 } | null, probeRayCount, rayCount
+> bakeLightmap(scene, opts)     // (M5) + everything above, bakeShadowmask, blendSeamsDebug;
+>   //                               `denoise: null` is the only way to skip the denoiser
+>   // → lightmap: Uint16Array[] — the FINISHED lightmap: denoised, dilated, seams blended
+>   //                          (light_accum_tex at the end of bake(); 4 entries per slice with SH)
+>   // → rawLightmap: Uint16Array[] — the same atlas before those passes (M4's `lightmap`)
+>   // → shadowmasks: { width, height, data: Uint8Array }[] | null — r8 per slice
+>   // → warnings: string[] — Godot's WARN_PRINTs of the bake
+>   // → directLight / lightSource / probes / rayCount / probeRayCount — as above
 > ```
 
 > **A lone flat mesh is refused** (ADR-0016, playbook §9.5): a scene whose
@@ -86,7 +96,8 @@ const result = await baker.bake(scene, {
   supersampling: 1,
   denoise: { strength: 1, range: 8 } | null,      // JNLM; null disables
   bakeDirectionalSH: false,                       // 4-slice L1 lightmaps
-  bakeShadowmask: false,
+  bakeShadowmask: false,                          // needs a dynamic directional light
+  blendSeamsDebug: false,                         // paint the seam lines instead of blending
   textureForBounces: true,                        // USE_LIGHT_TEXTURE_FOR_BOUNCES
   exposureNormalization: 1,
   regionSize: 512,                                // watchdog chunking
@@ -99,6 +110,7 @@ if (result.ok) {
   result.meshRects   // [{ slice, offset: [x,y], scale: [x,y] }] per addMesh
   result.probes      // { positions: Float32Array, sh9: Float32Array /* 9*3 per probe */ } | null
   result.shadowmasks // per-slice r8 arrays | null
+  result.warnings    // Godot's WARN_PRINTs (e.g. a shadowmask request without a dynamic light)
 } else {
   result.error       // typed BakeError
 }
@@ -127,6 +139,33 @@ Semantics notes:
 - **SH lightmaps (M4, `bakeDirectionalSH`).** Each ray adds
   `light × (¼, dir.y, dir.z, dir.x)` to four layers; after the bounce pass
   `lm_pack_l1.wgsl` stores L1 as ratios of L0 on a 0.5-centred scale (§6).
+- **Finishing passes (M5, `bakeLightmap`).** Godot's order, each pass
+  reading what the previous one wrote into the other of the two light
+  textures: `_pack_l1` (SH) → `_denoise` (unless `denoise` is null) →
+  `_dilate` → BLEND SEAMS → readback. Three upstream behaviours the port
+  keeps and the demo page states: the dilate takes the *first lit* neighbour
+  even for a lit texel, so the finished lightmap is the baked one shifted by
+  one texel (playbook §9.11); every shifted seam draw blends with
+  `uv_offsets[0].z`; and the triangle pass of the seam blend inherits the
+  line pass's half-pixel offset (which is what makes it the G-buffer's mask).
+- **Denoiser parameters.** `denoise.range` always sizes the atlas padding
+  and is the un-occlusion reach; with the denoiser off the un-occlusion runs
+  with 1 (Godot: `push_constant.denoiser_range = use_denoiser ? range : 1`).
+  `denoise.strength` is Godot's `denoiser_strength` — its `LightmapGI` default
+  is 0.1, this API's is 1 (DESIGN §1 sketch); the smaller the value the more
+  the patch term preserves edges (strength 0.05 holds a hard 0.2/0.8 shadow
+  edge, 0.1 softens it, 1 averages it away — `m5-selfcheck-harness.test.ts`).
+- **Shadowmask (`bakeShadowmask`, M5).** Godot `LightmapGI.shadowmask_mode`:
+  the shadow of the first *dynamic* directional light (`static: false`),
+  searched in the type-sorted light list after the atlas layout. Without one
+  Godot disables it with a warning — the result then has
+  `shadowmasks: null` and the warning in `warnings`; with several, the first
+  is baked and a second warning says so. The shadowmask is denoised and
+  dilated like the lightmap (never as SH: one layer per slice).
+- **`blendSeamsDebug` (M5).** Upstream's `debug` push-constant flag: the
+  seam lines paint (1, 1, 0) instead of blending, and the triangle pass —
+  whose debug output has alpha 1 — paints every chart texel they did not
+  reach magenta. A picture of what the pass does; nothing of it is kept.
 
 ## 2. Quality presets (Godot defaults, `register_types.cpp`)
 
@@ -151,14 +190,23 @@ below 32 rays Godot's soft-shadow code divides 0 by 0 for lights with
 - One file per kernel where practical: `lm_primary.wgsl`, `lm_secondary.wgsl`,
   `lm_unocclude.wgsl`, `lm_light_probes.wgsl`, `lm_dilate.wgsl` (✅ reference
   example), `lm_denoise.wgsl`, `lm_pack_l1.wgsl`, `lm_raster.wgsl`,
-  `lm_blendseams_lines.wgsl`, `lm_blendseams_triangles.wgsl`.
+  `lm_blendseams_lines.wgsl`, `lm_blendseams_triangles.wgsl`. PORT (M5,
+  ADR-0019): WGSL binds a storage texture's format into the binding's type,
+  and Godot runs the denoise and the dilate over its rgba8 shadowmask atlases
+  with the same SPIR-V it uses for the rgba16f lightmaps, so each of the two
+  has a *twin* with an `rgba8unorm` destination —
+  `lm_denoise_shadowmask.wgsl`, `lm_dilate_shadowmask.wgsl` — around a shared
+  body (`lm_denoise_inc.wgsl`, `lm_dilate_inc.wgsl`).
 - Shared declarations are **include snippets**: `lm_common_inc.wgsl` (the
   port of `lm_common_inc.glsl` — base set + structs), `lm_trace_inc.wgsl`
   (the `trace_ray` traversal core and its hit queries), `lm_params_inc.wgsl`
-  (the compute `Params` push constant, group 2) and
+  (the compute `Params` push constant, group 2),
   `lm_direct_light_inc.wgsl` (the direct-light section shared by the
   primary, bounce and probe kernels: PCG hash RNG, omni attenuation,
-  Halton/Vogel disks, `trace_direct_light`). An include must stay valid on
+  Halton/Vogel disks, `trace_direct_light`), `lm_dilate_inc.wgsl`
+  (`dilate_texel`, the 8-direction search) and `lm_denoise_inc.wgsl`
+  (`denoise_texel`: the JNLM body, its bindings 2–4 and the MIT attribution
+  block). An include must stay valid on
   its own (`tools/wgsl-check` validates every `.wgsl`), so a snippet that
   reads `params` includes `lm_params_inc.wgsl` itself. Kernels reference them with
   `#include "name.wgsl"`, resolved before compilation by
@@ -185,6 +233,13 @@ below 32 rays Godot's soft-shadow code divides 0 by 0 for lights with
 - Reserved words: WGSL reserves `type`, `size`, `range`, `filter`, `from`,
   `pad`, … — suffix with `_` (`type_`, `size_`, `range_`) and keep the GLSL
   name in comments.
+- PORT: a struct in a uniform buffer has no `bool` (WGSL keeps `bool` out
+  of host-shared address spaces). `RasterSeamsParams.debug_` is the C++
+  `uint32_t debug` — the GLSL declares `bool debug` over those bytes.
+- PORT: WGSL wants an *integer* array index for `texture_2d_array` sampling.
+  A layer interpolated as a float (upstream's `uv_interp.z`) is truncated to
+  `i32` only after proving it exact — the seam-blend passes read the layer
+  from `params.slice`, the value every vertex of the draw wrote.
 - Provenance header + `// GODOT-QUIRK:` / `// PORT:` markers are mandatory.
 
 ## 4. GPU data contracts (byte-exact with Godot — ADR-0008)
@@ -276,6 +331,22 @@ The push constant of `lm_raster.glsl` (std430). Note `atlas_size` is
 | 48 | grid_size | vec3⟨i32⟩ |
 | 60 | pad2 | u32 |
 
+### 4.9 `RasterSeamsParams` — 32 bytes (uniform, group 2 binding 0, dynamic offset)
+
+The push constant of `lm_blendseams.glsl` (std430) — byte-identical to C++
+`RasterSeamsPushConstant`. Writers: `writeRasterSeamsPushConstant`; pinned by
+`test/structs.test.ts`. The schedule that fills it is
+`planSeamBlendPasses` (driver/stages/blendseams.ts).
+
+| Offset | Field | Type |
+|---|---|---|
+| 0 | base_index | u32 — first seam (lines) or triangle (triangles) of the draw |
+| 4 | slice | u32 — atlas layer |
+| 8 | uv_offset | vec2⟨f32⟩ — `(uv_offsets[j].xy − 0.5) / atlas_size` |
+| 16 | debug | u32 — GLSL `bool debug` |
+| 20 | blend | f32 — the source alpha of the blend |
+| 24 | pad | u32 × 2 |
+
 ## 5. Canonical WGSL binding map
 
 Mirrors `lm_common_inc.glsl` with the deltas called out (ADR-0005).
@@ -310,9 +381,14 @@ Realized so far:
 | Kernel | group 1 |
 |---|---|
 | `lm_raster` | *(none — groups 0 + 2 only; the driver binds an empty placeholder at index 1)* |
+| `lm_blendseams_lines` | 0 = `src_color_tex` texture_2d_array⟨f32⟩ — `light_accum_tex2`, the copy taken before the pass (sampled with the base set's `linear_sampler`); groups 0 (vertices 1, seams 5 in the vertex stage) + 2 (`RasterSeamsParams`) |
+| `lm_blendseams_triangles` | 0 = `src_color_tex` as above (reached only with `debug` off); groups 0 (vertices 1, triangles 2) + 2 (`RasterSeamsParams`) |
 | `lm_unocclude` | 0 = `position_src` texture_2d_array (rgba32f, unfilterable-float), 1 = `unocclude_src` (same), 2 = `position_dst` storage rgba32f write, 3 = `unocclude_dst` storage rgba32f write — **PORT** ping-pong, upstream uses read_write images |
-| `lm_dilate` | 0 = dest storage rgba16f write, 1 = source texture array |
-| `lm_primary` | 0 = `dest_light` storage rgba16f write (driver: `light_source_tex`), **1 omitted** (upstream binds `light_dest_tex` here, "will be unused"), 2 = `source_position` texture (rgba32f, unfilterable-float), 3 = `source_normal` texture (rgba16f), 4 = `accum_light` storage rgba16f write (driver: `light_accum_tex`), 5 = `shadowmask` storage rgba8unorm write — **PORT** (ADR-0015): only used with `USE_SHADOWMASK`; the driver binds a 1×1×1 stand-in while the variant is off, 6 = area-light atlas (post-M6, not declared) |
+| `lm_dilate` | 0 = dest storage rgba16f write, 1 = source texture array (`lm_dilate_inc.wgsl` has no bindings of its own) |
+| `lm_dilate_shadowmask` | 0 = dest storage **rgba8unorm** write, 1 = source texture array (the rgba8 shadowmask atlas) — PORT, ADR-0019 |
+| `lm_denoise` | 0 = dest storage rgba16f write, 1 = source_light texture array, 2 = source_normal (rgba16f), 3 = unocclude_mask (rgba32f), 4 = `DenoiseParams` uniform (32 B) — bindings 2–4 declared by `lm_denoise_inc.wgsl` |
+| `lm_denoise_shadowmask` | as `lm_denoise`, with 0 = dest storage **rgba8unorm** write and 1 = the rgba8 shadowmask atlas — PORT, ADR-0019 |
+| `lm_primary` | 0 = `dest_light` storage rgba16f write (driver: `light_source_tex`), **1 omitted** (upstream binds `light_dest_tex` here, "will be unused"), 2 = `source_position` texture (rgba32f, unfilterable-float), 3 = `source_normal` texture (rgba16f), 4 = `accum_light` storage rgba16f write (driver: `light_accum_tex`), 5 = `shadowmask` storage rgba8unorm write — **PORT** (ADR-0015): only used with `USE_SHADOWMASK`; the driver binds the real `shadowmask_tex` while shadowmasks are baked (`bakeShadowmask`, M5) and a 1×1×1 stand-in while the variant is off, 6 = area-light atlas (post-M6, not declared) |
 | `lm_secondary` | 0 = `dest_light` storage rgba16f write — the ping-pong *destination* (upstream's "unused" binding, ADR-0018), 1 = `source_light` texture (the primary pass's `light_source_tex`; declared by `lm_indirect_light_inc.wgsl`, the same number in the probes kernel), 2 = `source_position` texture (rgba32f), 3 = `source_normal` texture (rgba16f), 4 = `accum_light` texture (rgba16f, sampled — **PORT** ping-pong: upstream reads and writes one read_write image), 5 = `environment` texture_2d (rgba16f, ADR-0006), 6 = area-light atlas (post-M6, not declared) |
 | `lm_light_probes` | 0 = `light_probes` storage buffer **read_write** (`vec4<f32>[]`, 9 per probe, 144 B — the port's one read_write buffer; with the base set's seven that is WebGPU's core guarantee of 8 per stage exactly, ADR-0005), 1 = `source_light` texture (as above), 2 = `environment` texture_2d (rgba16f) — the same panorama at another binding number than in `lm_secondary`, which is why the include takes it as a function parameter, 6 = area-light atlas (post-M6, not declared) |
 | `lm_pack_l1` | 0 = `dest_light` storage rgba16f write, 1 = `source_light` texture (sampled) — source and destination must differ (upstream SWAPs its two light textures); no pipeline override constant (an `override` nothing reachable uses is not in the module's interface, playbook §5.21) |
@@ -325,7 +401,10 @@ buffer; ADR-0003). The binding declares an explicit `size` of one ring slot and
 passes reuse it for their push constants (`RasterPushConstant`,
 `RasterSeamsPushConstant` — same mechanism); a pipeline layout's index is the
 `@group()` index, so render pipelines carry an empty placeholder layout + bind
-group at index 1.
+group at index 1. The seam-blend layer writes up to ten push constants (the
+line draw, the triangle mask, eight shifted line draws) and the dilate one
+per atlas layer; a stage batches its submits by the ring's capacity when its
+writes would not fit one.
 
 ## 6. Outputs
 
@@ -356,7 +435,20 @@ group at index 1.
   `probeIrradiance` / `probeIrradianceOverPi` (`core/scene/probe-sh.ts`)
   evaluate them with the renderer's own math — consumer-side helper, not a
   port of lightmapper code.
-- Shadowmasks (optional): r8 per slice.
+- Finished lightmap (M5, `bakeLightmap`): `lightmap` is `light_accum_tex`
+  at the end of `bake()` — after `_denoise` (unless `denoise` is null),
+  `_dilate` and BLEND SEAMS; `rawLightmap` is the same atlas as
+  `bakeIndirectLight` returns it. Alpha survives the finishing passes (the
+  seam blend keeps the destination's alpha; Godot drops it on export:
+  its textures are RGBH), so a texel is lit where alpha ≥ 0.5 — after the
+  dilate that includes up to `4 × supersampling` texels of padding around
+  every chart.
+- Shadowmasks (M5): `shadowmasks` is null unless `bakeShadowmask` was
+  requested and the scene has a dynamic directional light; otherwise
+  `{ width, height, data: Uint8Array }` per slice — the red channel of
+  Godot's rgba8 `shadowmask_tex` after its own denoise and dilate
+  (`img->convert(Image::FORMAT_R8)`), 0 where the dynamic light is fully
+  shadowed and 255 where it is not.
 
 ## 7. Naming & style
 

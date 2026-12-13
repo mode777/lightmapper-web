@@ -502,7 +502,10 @@ export async function bakeIndirectLight(
  * one it was derived from, the shadowmasks and the probes.
  *
  * With the stage graph complete this is the `bake()` of DESIGN §1; the
- * `Lightmapper` class that sketch wraps it in is M6's package polish.
+ * `Lightmapper` class that sketch wraps it in is M6's package polish
+ * (ADR-0020). `rawLightmap` is the port's own addition — the demo shows
+ * the two side by side, and the analytic self-check reads it as the
+ * finishing passes' input.
  * Same cancellation and failure contract as `bakeGBuffer`.
  */
 export async function bakeLightmap(

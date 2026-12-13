@@ -5,19 +5,24 @@ package that bakes lightmap atlases and light probes for arbitrary scenes —
 no engine, no server, no native build step. Feed it meshes, lights and an
 environment; get HDR lightmaps back.
 
-> Status: **M4 done** — the CPU data plane (scene model, unwrap via xatlas,
+> Status: **M5 done** — the CPU data plane (scene model, unwrap via xatlas,
 > atlas packer, acceleration structure) is byte-verified against C++
-> extractions of the upstream code, and three GPU stages are live: the
-> G-buffer (split raster passes + edge expansion, un-occlusion), the
+> extractions of the upstream code, and the whole GPU pipeline is live:
+> the G-buffer (split raster passes + edge expansion, un-occlusion), the
 > **direct-light pass** (Halton texel anti-aliasing, Vogel-disk soft shadows,
-> transparency) and the **indirect pass** (path-traced bounces, SH
-> directional lightmaps, light probes). All run on WebGPU and are checked
-> analytically against closed-form expectations on a software-WebGPU
-> browser. Next: denoising and seam blending (M5). See the
+> transparency), the **indirect pass** (path-traced bounces, SH directional
+> lightmaps, light probes) and the **finishing passes** (JNLM denoiser,
+> dilate, seam blend, shadowmask). All run on WebGPU; the stages are checked
+> analytically against closed-form expectations and against a model of each
+> kernel on a software-WebGPU browser. Not done: the visual parity check
+> against a native Godot bake (it needs a GPU machine). Next: the full
+> Cornell-box demo and package polish (M6). See the
 > [roadmap](docs/ROADMAP.md) for the path to a working browser demo.
 >
-> 🎬 **Live demo (WebGPU probe + M2 G-buffer + M3 direct light + M4 bounce
-> light and probes):** https://mode777.github.io/lightmapper-web/
+> 🎬 **Live demo (WebGPU probe, then the whole bake stage by stage: M2
+> G-buffer, M3 direct light, M4 bounce light and probes, M5 finished
+> lightmap with downloads and a native-bake comparison):**
+> https://mode777.github.io/lightmapper-web/
 
 ## Why this exists
 
@@ -45,7 +50,7 @@ project extracts it instead. The full feasibility analysis lives in
 | `packages/gbuffer` | Renders albedo/emission-on-UV2 from simple materials (replaces Godot's `bake_render_uv2`) |
 | `packages/io`, `packages/adapters` | Future: glTF/PNG/EXR I/O, three.js adapters (M6) |
 | `tools/wgsl-check` | naga-based WGSL validator used in CI (no GPU needed) |
-| `tools/verify-demo-remote.py`, `tools/selfcheck/` | Analytic end-to-end check of the demo on a software-WebGPU browser (on demand): G-buffer vs. fixture geometry, direct light vs. closed-form expectations |
+| `tools/verify-demo-remote.py`, `tools/selfcheck/` | Analytic end-to-end check of the demo on a software-WebGPU browser (on demand), one stage per milestone: G-buffer vs. fixture geometry, direct / indirect light vs. closed-form expectations, the finishing passes vs. a model of each kernel |
 | `demos/cornell` | The browser demo (deployed to GitHub Pages) |
 | `docs` | Architecture, design, decisions, risks, roadmap, porting playbook, research report |
 
@@ -73,6 +78,10 @@ npm install          # workspaces: packages/*, demos/*
 npm run verify       # typecheck + unit tests + demo build
 npm run check:shaders  # optional: naga WGSL validation (needs cargo)
 npm run dev -w demos/cornell   # demo dev server
+
+npm run build:demo   # then, with a software-WebGPU machine reachable (AGENTS.md):
+python3 tools/verify-demo-remote.py --stage m5            # fixture + micro-scenes, ≈ 9 min
+python3 tools/verify-demo-remote.py --stage m5 --scenes-only   # micro-scenes only, ≈ 1 min
 ```
 
 CI (GitHub Actions):

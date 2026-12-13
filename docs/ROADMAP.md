@@ -15,13 +15,16 @@ Each milestone ends with something a human can see or a test can prove.*
   and checks the baked atlases against closed-form expectations
   (`--stage m2`: G-buffer vs. fixture geometry; `--stage m3`: direct light
   vs. the lighting math, nine micro-scenes; `--stage m4`: indirect light
-  and probes, the fixture's colour bleeding and 23 micro-scenes). Not a CI
-  gate,
+  and probes, the fixture's colour bleeding and 23 micro-scenes;
+  `--stage m5`: the finishing passes against a model of each kernel —
+  denoise, dilate, seam blend, shadowmask — and the fixture's coverage
+  after the dilate). Not a CI gate,
   but run it before asking for visual verification — WebGPU validation
   errors never throw, so a broken stage otherwise looks like an empty bake.
 - **Golden (on-demand):** byte/image comparison against native Godot dumps on
   a GPU machine (methodology: PORTING_PLAYBOOK §7). Recommended at M2, M3, M5
-  boundaries; not a CI gate.
+  boundaries; not a CI gate. Still open for every milestone so far — no GPU
+  machine has been available; the M5 exit criteria name it explicitly.
 - **No extensive e2e suites** (project policy, ADR-0011). One smoke check that
   the demo page loads without console errors is the maximum browser
   automation we want.
@@ -238,18 +241,66 @@ Everything here is unit-testable without a GPU.
   when a GPU machine is available (playbook §7) — probes and lightmap
   against ours.
 
-## M5 — Finishing passes — est. 2–3 weeks
+## M5 — Finishing passes ✅ (code done 2026-12-13; see the exit criteria)
 
-- [ ] `lm_denoise.wgsl`: verbatim JNLM port (ADR-0010) incl. SH 4-slice mode
+- [x] `lm_denoise.wgsl`: verbatim JNLM port (ADR-0010) incl. SH 4-slice mode
       and `region_size / 2` chunking for SH
-- [ ] Seam blend raster passes (`lm_blendseams_{lines,triangles}.wgsl`), the
+- [x] Seam blend raster passes (`lm_blendseams_{lines,triangles}.wgsl`), the
       9-offset `uv_offsets` schedule, z-buffer masking, alpha-blend state
-- [ ] Wire dilate into the driver (kernel already ported in M0 ✅)
-- [ ] Shadowmask mode (optional flag; `USE_SHADOWMASK` define)
-- [ ] Tone-mapped PNG + rgbah download buttons in the demo
-- **Exit criteria:** visual parity check vs native Godot bake of the same
-  fixture scene (side-by-side in the demo or via golden EXRs). Seams smooth,
-  denoiser effective at medium quality.
+- [x] Wire dilate into the driver (kernel already ported in M0 ✅)
+- [x] Shadowmask mode (optional flag; `USE_SHADOWMASK` define)
+- [x] Tone-mapped PNG + rgbah download buttons in the demo
+- Notes: `bakeLightmap(scene, options)` is the entry point — the whole stage
+      graph (ADR-0017), G-buffer → direct → indirect → probes → denoise →
+      dilate → blend seams → readback — returning the finished lightmap, the
+      un-finished one it was derived from, the probes and, on request, the
+      shadowmasks. The two light textures swap exactly where Godot
+      `SWAP`s them, so each pass reads the one the previous one wrote. The
+      shadowmasks are rgba8unorm, and WGSL binds a storage format into the
+      binding's type, so the denoise and dilate runs over them use kernel
+      twins with an `rgba8unorm` destination (ADR-0019). The fixture has no
+      seams of its own — separate meshes, flat boxes, charts that touch in
+      the atlas — so the M5 demo scene adds a platform of four coplanar
+      quads in four charts (`finishingScene`), and the demo's seam-lines
+      toggle shows where they are.
+- **Verified** on software WebGPU with `tools/verify-demo-remote.py --stage
+      m5`, against a model of each kernel written from the GLSL
+      (`tools/selfcheck/m5-finishing-passes.js`), on 12 micro-scene checks:
+      the dilate bit for bit (4,096 texels; 992 of them lit texels that took
+      their left neighbour's light, 451 padding texels filled); the JNLM
+      denoiser at three parameter sets — every texel equal to the model to
+      the last f16 unit — and on SH lightmaps (16,384 texels, one unit at
+      most); the seam blend on a 2×2 block of coplanar quads: with Godot's
+      debug flag exactly the 223 predicted texels painted yellow and the
+      609 predicted chart texels magenta, then the blend itself equal to the
+      model to the last f16 unit, alone and after the denoiser; and the
+      shadowmask — raw the slab's footprint to the byte (4,084 texels; 12
+      within a quarter texel of the umbra's edge left out), denoised to the
+      byte (2,504), absent with Godot's warning, and of the first of two
+      dynamic lights. On the fixture (1024×512 × 2 slices, 32 rays per
+      texel, one bounce, denoiser on; ≈ 507 s on the box): no NaN/Inf or
+      negative texel before or after, every one of the 1,048,576 texels'
+      coverage after the dilate as predicted (34,654 padding texels lit),
+      the mean step between lit neighbours down from 0.167 to 0.017 and the
+      mean light within 2 % (1.132 → 1.112).
+- Porting findings worth knowing (playbook §9.11, §9.12): the dilate
+      replaces every lit texel that has a lit left neighbour with that
+      neighbour's light — the finished lightmap is the baked one shifted by
+      one texel; and a seam line covers a half-open run of texels on the
+      verification box — the texel at its larger-coordinate end is not
+      drawn. A blend factor Godot never varies (`uv_offsets[0].z` for all
+      eight shifted draws), a triangle pass that inherits the line pass's
+      half-pixel offset, and a debug flag that paints the depth mask magenta
+      are marked in the driver.
+- **Exit criteria:** the analytic checks pass and the kernels equal the
+      *math* on software WebGPU; "denoiser effective" and "seams smooth" are
+      to be verified by a human on the Pages deployment (the M5 card shows
+      the un-finished and the finished lightmap side by side, and paints the
+      seam lines on request). The **visual parity check against a native
+      Godot bake is still open**: it needs a GPU machine. The demo's M5 card
+      loads PNG exports of a native bake next to ours (difference view and
+      mean deviation), and the rgbah download is our side of a golden
+      comparison (playbook §7).
 
 ## M6 — The demo & package polish — est. 1–2 weeks
 

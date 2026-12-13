@@ -295,6 +295,10 @@ new ADR that references the old one — never edit history.
   list — the chart-edge band, the f16 accumulation across ray chunks,
   rasterizer snapping, the double ray bias and coplanar faces — each
   reproduced and pinned by `tools/selfcheck/m4-indirect-light.js`.
+   *Addendum (2026-12-13, M5):* the finishing passes added §9.11 (the
+   dilate overwriting lit texels) and §9.13 (the seam blend's fixed blend
+   factor and inherited offset), each reproduced and pinned by
+   `tools/selfcheck/m5-finishing-passes.js` — the dilate bit for bit.
 
 ## ADR-0018: The lightmap ping-pongs per slice instead of a read-modify-write image
 
@@ -357,3 +361,58 @@ new ADR that references the old one — never edit history.
   next to its stage and the GPU loop only consumes that plan, which is what
   makes the driver unit-testable against a recording fake device
   (`test/m3-driver.test.ts`).
+   *Addendum (2026-12-13, M5):* the stage graph is complete —
+   `stages/denoise.ts`, `stages/dilate.ts`, `stages/blendseams.ts` follow
+   the pack pass — and the M5 entry point is `bakeLightmap` (ADR-0020).
+
+## ADR-0019: A kernel Godot runs over two storage formats becomes two modules
+
+- **Status:** Accepted (2026-12-13)
+- **Context:** Godot's `denoise` and `dilate` SPIR-V declare their
+  destination `layout(rgba16f)`, and `bake()` binds the shadowmask atlases
+  (created `R8G8B8A8_UNORM`) to them like the lightmaps
+  (`_denoise(shadowmask_tex2, normal_tex, shadowmask_tex, …)`,
+  `_dilate(shadowmask_tex2, shadowmask_tex, …)`). Vulkan leaves a mismatch
+  between a shader's image format and the view's undefined; in practice the
+  hardware writes through the view's format, so a denoised shadow is
+  quantized to 8 bits before the dilate reads it. WGSL binds the storage
+  format into the binding's *type*: one module cannot serve both.
+  Alternatives: (a) keep the shadowmasks rgba16f and convert at the end —
+  another texture format than Godot's and no quantization between the
+  denoise and the dilate; (b) run the rgba16f kernel into a temporary and
+  blit into rgba8 — a pass Godot has no equivalent of, with the same
+  rounding-order problem; (c) a module per format around one body.
+- **Decision:** (c). `lm_denoise_inc.wgsl` and `lm_dilate_inc.wgsl` hold the
+  verbatim bodies (and, for the denoise, its bindings 2–4 and the MIT
+  attribution block); `lm_denoise.wgsl` / `lm_dilate.wgsl` declare a
+  `rgba16float` destination, `lm_denoise_shadowmask.wgsl` /
+  `lm_dilate_shadowmask.wgsl` an `rgba8unorm` one. The driver picks by
+  variant (`DenoiseVariant`, `DilateVariant`).
+- **Consequences:** each kernel exists once, reviewable against upstream;
+  the twins are three lines each and naga validates them in CI. The
+  shadowmask is rounded to a byte exactly where Godot's hardware rounds it.
+  The self-check's shadowmask scenes agree with the model to the byte —
+  raw (4,084 texels) and denoised (2,504).
+
+## ADR-0020: `bakeLightmap` is the M5 entry point; the `Lightmapper` class is M6's
+
+- **Status:** Accepted (2026-12-13)
+- **Context:** ADR-0017 promised that the `bake()` of DESIGN §1 becomes a
+  thin wrapper once the stage graph is complete (M5). The sketch has
+  `new Lightmapper({ device, … }).bake(scene, options)` returning
+  `lightmaps`, `meshRects`, `probes`, `shadowmasks`.
+- **Decision:** M5 adds `bakeLightmap(scene, options)` to the family of the
+  earlier entry points — same options, progress, cancellation and failure
+  contract — running the complete graph and returning the finished lightmap
+  (`lightmap`), the un-finished one it was derived from (`rawLightmap`),
+  the primary pass's atlases, the probes, the shadowmasks (`r8` per slice,
+  or null) and Godot's warnings. The class wrapper, the `lightmaps` naming
+  and the package builds are polish and stay with M6 (ADR-0012's
+  follow-through).
+- **Consequences:** `rawLightmap` is not a Godot output: the demo shows the
+  two side by side and the self-check reads it as the finishing passes'
+  input; it costs one readback per bake. The earlier entry points keep
+  their results as diagnostics. One fidelity fix landed with the stage and
+  applies to all of them: with the denoiser off, the un-occlusion runs with
+  reach 1, as Godot passes it (`push_constant.denoiser_range =
+  use_denoiser ? range : 1.0`); the atlas padding still reserves the range.

@@ -32,15 +32,15 @@ Pinned commit: `67421f36e5069e62573c44beb8dd2f8f91e065b0` (master 2026-11-20;
 | Target file | Godot source | Kernel | Workgroup | Difficulty | Gotchas |
 |---|---|---|---|---|---|
 | `lm_raster.wgsl` (+split variant) | `lm_raster.glsl` | gbuffer raster (vertex+fragment) | raster | M | **DONE (M2)** — split passes are two fragment entry points (ADR-0004 note); `dpdx/dpdy` for texel size; half-pixel uv_offset; `FA_SMOOTHEN_POSITION`; wireframe→edge expansion (ADR-0007); flat varyings; vertex pulling |
-| `lm_blendseams_lines.wgsl` | `lm_blendseams.glsl#lines` | raster | raster | M | line-list; seams indexing (`seam_subidx` 0..3 pairing); push constants per draw |
-| `lm_blendseams_triangles.wgsl` | `lm_blendseams.glsl#triangles` | raster | raster | E | z-mask draw; blend=0 |
+| `lm_blendseams_lines.wgsl` | `lm_blendseams.glsl#lines` | raster | raster | M | **DONE (M5)** — line list, four vertices per seam: the position is one edge of the seam (+ the draw's `uv_offset`), the interpolated uv the matching point of the OTHER edge (`seam_subidx` 0–1 pair b→a, 2–3 a→b; `a` is the edge of the cell processed second — the port's detection order, pinned against its seams buffer); clip-space Y flipped (§5.14); the layer is taken from `params.slice` (WGSL wants an integer array index — §3); blend src-alpha / one-minus-src-alpha with `alpha = blend`, the destination alpha kept; verified: with Godot's debug flag exactly the predicted texels are painted (`--stage m5`) |
+| `lm_blendseams_triangles.wgsl` | `lm_blendseams.glsl#triangles` | raster | raster | E | **DONE (M5)** — the depth mask between the two line passes: `blend` 0, so only its depth remains (LESS against the lines' clip z, the buffer cleared per layer); it INHERITS the first line draw's half-pixel `uv_offset` (the push constant is reused, §9.13), which makes it the G-buffer's exact fill coverage; its debug output has alpha 1, so with the debug flag the mask turns magenta (§5.25) |
 | `lm_secondary.wgsl` (+ `lm_indirect_light_inc.wgsl`) | `lm_compute.glsl#secondary` | compute | 8×8 | H | **DONE (M4)** — the path loop (`trace_indirect_light`, `trace_environment_color`) lives in `lm_indirect_light_inc.wgsl`, shared with the probes kernel so it exists once; the `depth -= 1u` transparency juggling is *used* (unsigned wrap-around is defined arithmetic in WGSL); Russian roulette; emission × `albedo_alpha.a`; `USE_LIGHT_TEXTURE_FOR_BOUNCES` is an override constant (ADR-0015) that does not prune bindings, so `source_light` (the M3 `lightSource` readback) is always bound; the panorama is an rgba16f **function parameter** (binding 5 here, 2 in the probes kernel — an include must stay valid on its own); `trace_ray_closest_hit_triangle` added to `lm_trace_inc.wgsl`; Tint rejects swizzle compound assignment (§5.23). Accumulation **ping-pongs** between two textures instead of a read_write image, parity per slice (ADR-0018). Verified analytically: 15 light-map checks, 0 mismatches (`verify-demo-remote.py --stage m4`) |
 | `lm_unocclude.wgsl` | `lm_compute.glsl#unocclude` | compute | 8×8 | M | **DONE (M2)** — ping-pong instead of read_write rgba32f images (sampled sources + write-only destinations); `bias×10` quirk; store mask into unocclude.r; validated analytically by `tools/verify-demo-remote.py` |
-| `lm_primary.wgsl` | `lm_compute.glsl#primary` | compute | 8×8 | H | **DONE (M3)** — traversal via `lm_trace_inc.wgsl` (+`trace_ray_closest_hit_triangle_albedo_alpha`); `trace_direct_light` and its helpers in `lm_direct_light_inc.wgsl`; `Params` from `lm_params_inc.wgsl`. SH L1 and shadowmask variants are override constants (ADR-0015) — compiled, not yet executed (their driver support is M4/M5 work). Reproduces the upstream defects §9.1–9.3 on purpose. Verified analytically: 9 micro-scenes + fixture regions, 0 mismatches (`verify-demo-remote.py --stage m3`) |
+| `lm_primary.wgsl` | `lm_compute.glsl#primary` | compute | 8×8 | H | **DONE (M3)** — traversal via `lm_trace_inc.wgsl` (+`trace_ray_closest_hit_triangle_albedo_alpha`); `trace_direct_light` and its helpers in `lm_direct_light_inc.wgsl`; `Params` from `lm_params_inc.wgsl`. SH L1 and shadowmask variants are override constants (ADR-0015) — the SH variant runs since M4, the shadowmask variant since M5 (`bakeShadowmask`: the kernel stores the shadow of `shadowmask_light_idx` into a rgba8unorm atlas). Reproduces the upstream defects §9.1–9.3 on purpose. Verified analytically: 9 micro-scenes + fixture regions, 0 mismatches (`verify-demo-remote.py --stage m3`) |
 | `lm_light_probes.wgsl` | `lm_compute.glsl#light_probes` | compute | 64×1×1 | M | **DONE (M4)** — one invocation per probe; the SH L2 basis and the `4 / ray_count` scaling on the final chunk (`ray_to == ray_count`); accumulates across dispatches in its own **read_write storage buffer** — the port's one, and with the base set's seven exactly WebGPU's core guarantee of 8; the direction generators moved into `lm_direct_light_inc.wgsl`. With probe generation *disabled* a bake still carries Godot's 8 bounds-endpoint probes after the user's, so the n-th user probe is index n (analytic checks index their own). Verified analytically: 7 probe checks, 0 mismatches |
 | `lm_pack_l1.wgsl` | `lm_compute.glsl#pack_coeffs` | compute | 8×8 | E | **DONE (M4)** — each L1 coefficient as a ratio of L0 on a 0.5-centred scale, `c / (8·L0 + 1e-6) + 0.5` (the renderer reads it back as L0·4·(p − 0.5)); dispatched once per slice over the whole atlas into the *other* light texture (upstream SWAPs); names **no pipeline override constant** — the shared include declares `cluster_aabb_offset_u32`, but nothing this kernel reaches uses it, and an override nothing uses is not in a module's interface (§5.21). Verified: both `shLightmaps` micro-scenes score all four packed layers |
-| `lm_dilate.wgsl` | `lm_compute.glsl#dilate` | compute | 8×8 | E | **DONE — reference example** |
-| `lm_denoise.wgsl` | `lm_compute.glsl#denoise` | compute | 8×8 | H | JNLM: verbatim constants; patch window 3; feature weights; SH 4-slice mode (`×4` L0 delta); region chunking (size/2 for SH); keep MIT attribution block |
+| `lm_dilate.wgsl` (+ `lm_dilate_inc.wgsl`, `lm_dilate_shadowmask.wgsl`) | `lm_compute.glsl#dilate` | compute 8×8 | E | **DONE — reference example** (wired in M5): the search is `dilate_texel` in `lm_dilate_inc.wgsl`; a lit texel takes its FIRST lit neighbour in the 8-direction order too (§9.11); the shadowmask run stores rgba8unorm through a twin module (ADR-0019); dispatched over every atlas layer in one compute list (batched by the Params ring only when they do not fit); verified bit for bit |
+| `lm_denoise.wgsl` (+ `lm_denoise_inc.wgsl`, `lm_denoise_shadowmask.wgsl`) | `lm_compute.glsl#denoise` | compute 8×8 | H | **DONE (M5)** — JNLM verbatim in `lm_denoise_inc.wgsl`, MIT attribution block included (ADR-0010); patch window 3; the spatial / patch / albedo / normal / occlusion weights; `DenoiseParams` at binding 4 (spatial 5, albedo 1, normal 0.1, filter 10 — fixed upstream; strength and range are the user's); SH 4-slice mode: all four layers of a slice in one dispatch, patch distances ×4 from L0; region chunking at `region_size / 2` for SH; names no override constant (§5.21); the shadowmask run stores rgba8unorm through a twin (ADR-0019). Verified against a model of the kernel: every texel equal to the last f16 unit at three parameter sets, one unit at most on SH lightmaps |
 
 (`lm_area_lights_inc.glsl` is master-only — port only with area-light support,
 post-M6.)
@@ -58,7 +58,7 @@ post-M6.)
 | `accel/clusters.ts` | `_sort_triangle_clusters` | M | median split on longest axis; `next_pow2(count/2)` lower-bounded by cluster size; cluster indices layout for merged buffer (ADR-0005) |
 | `accel/bounds.ts` | AABB merge/grow | E | grow by 0.1; include probe positions |
 | `scene/probes.ts` | `LightmapGI::_bake` "STEP 2, CREATE PROBES" (+ `_plot_triangle_into_octree`, `_gen_new_positions_from_octree`) | M | probe bounds grown by `size.length()·0.001` *and* cell-snapped on the non-longest axes (grids extend past the geometry); 8 endpoint probes even with generation *disabled* — they come after the user's; generated probes within `cell_size·0.5` of a user probe are dropped; positions recomputed as `bounds.position + Vector3i(pos)·cell` |
-| `driver/*.ts` | `bake()` stage graph | H | M2–M4 subset ✅ — one orchestrator (`bake.ts`: CPU steps, then `createGpuBake` shared state → `stages/gbuffer.ts` → `stages/direct-light.ts` → `stages/indirect-light.ts` → `stages/light-probes.ts` → `stages/pack-l1.ts`), entered through `bakeGBuffer` / `bakeDirectLight` / `bakeIndirectLight` (ADR-0017); region loop with submit + `onSubmittedWorkDone` per region (ADR-0009), `markSynced` on the params ring after each; validation scopes per unit (`error-scope.ts`). M4 added the ray-chunk loops (one submit and one await per chunk, where upstream syncs): the lightmap **ping-pongs between `light_accum_tex` and `light_dest_tex`, parity tracked per slice** (ADR-0018 — a global chunk count loses every second slice's light), the probes accumulate in a read-modify-write buffer, and SH lightmaps pack their L1 layers after the bounce pass. Still to port with M5: denoise, the dilate wiring, blendseams. Unit-tested against a recording fake device that also applies WebGPU's pipeline-constant rule (`test/m4-driver.test.ts`, `test/helpers/fake-gpu.ts`) |
+| `driver/*.ts` | `bake()` stage graph | H | the whole graph ✅ — one orchestrator (`bake.ts`: CPU steps, then `createGpuBake` shared state → `stages/gbuffer.ts` → `stages/direct-light.ts` → `stages/indirect-light.ts` → `stages/light-probes.ts` → `stages/pack-l1.ts` → `stages/denoise.ts` → `stages/dilate.ts` → `stages/blendseams.ts`), entered through `bakeGBuffer` / `bakeDirectLight` / `bakeIndirectLight` / `bakeLightmap` (ADR-0017, ADR-0020); region loop with submit + `onSubmittedWorkDone` per region (ADR-0009), `markSynced` on the params ring after each; validation scopes per unit (`error-scope.ts`). M4 added the ray-chunk loops (one submit and one await per chunk, where upstream syncs): the lightmap **ping-pongs between `light_accum_tex` and `light_dest_tex`, parity tracked per slice** (ADR-0018 — a global chunk count loses every second slice's light), the probes accumulate in a read-modify-write buffer, and SH lightmaps pack their L1 layers after the bounce pass. M5 added the finishing stages: the two light textures are kept as a pair and **swapped exactly where Godot `SWAP`s them** (so the readback follows the pair), the seam-blend draw list comes from a pure plan that reproduces the push constant as upstream leaves it (`planSeamBlendPasses`), the shadowmask needs a dynamic directional light found in the type-sorted list, and a stage batches its submits by the Params ring's capacity. Unit-tested against a recording fake device that also applies WebGPU's pipeline-constant rule (`test/m4-driver.test.ts`, `test/m5-driver.test.ts`, `test/helpers/fake-gpu.ts`) |
 | `driver/readback.ts` | `texture_get_data` usage | M | 256 B row alignment; rgbah/rgba8 decode; per-slice staging buffers |
 | `lights.ts` | `add_*_light` field packing | E | `size = tan(angular_distance)`; `inv_spot_attenuation = 1/attenuation`; area fields unused until post-M6 |
 | `unwrap/index.ts` | `xatlas_unwrap/register_types.cpp` | E | watlas options: `fixWinding`, `padding 1`, `maxChartSize 4094`, `blockAlign`, `texelsPerUnit 1/texelSize`; normalize UVs by atlas dims; degenerate-triangle epsilon filter |
@@ -95,6 +95,11 @@ post-M6.)
 | `float f;` left undefined on an early `return` | WGSL zero-initializes `var f: f32;` | harmless for every caller so far; say so in a PORT note |
 | `out vec3 r_v` written in some branches only | `*r_v = …` through `ptr<function, vec3<f32>>` | the pointer targets a `var` in the *caller* — writes survive early returns, as `out` does |
 | reserved words (`type`, `size`, `range`, `filter`, `from`, `pad`, …) | suffix `_` | `type_`, `size_`, `range_`, `from_`, `pad_` |
+| `textureLod(sampler2DArray(src, linear_sampler), uv_interp, 0.0)` with an interpolated **layer** (lm_blendseams) | `textureSampleLevel(src, linear_sampler, uv, i32(params.slice), 0.0)` | WGSL wants an integer array index; truncating a float that every vertex set alike can still land below it — read the uniform the vertex stage read |
+| `layout(rgba16f) uniform image2DArray dest_light`, bound to rgba16f lightmaps *and* rgba8 shadowmasks | two modules whose `dest_light` differs (`rgba16float` / `rgba8unorm`) around one shared body | the storage format is part of the binding's *type* in WGSL (ADR-0019); upstream's rgba8 binding is undefined behaviour in Vulkan, the hardware converts through the view's format |
+| `bool debug;` in a push constant | `debug_: u32`, tested `!= 0u` | WGSL keeps `bool` out of host-shared address spaces; the bytes are the C++ `uint32_t debug` |
+| `const int HALF_SEARCH_WINDOW = denoise_params.half_search_window;` | `let HALF_SEARCH_WINDOW = …` | a WGSL `const` is a creation-time constant; a uniform needs `let` |
+| `uint lightmap_slice = slice_base + i;` passed to `texelFetch` | `i32(slice_base + i)` | uint → int is implicit in GLSL |
 
 Layout equivalence (why our bytes match): WGSL aligns `vec3<f32>` to 16 and
 `vec2<f32>` to 8 exactly like std140/std430 for these struct shapes. Every
@@ -173,6 +178,20 @@ flow stage by stage. When wiring a new kernel:
    GLSL sets must be complete. WebGPU only needs *statically used*
    bindings: declare what the kernel reads, skip the rest, and say so in
    the kernel header so the binding map stays auditable.
+7. Follow the `SWAP`s (M5). From the L1 pack on, Godot alternates its two
+   light textures with `SWAP(light_accum_tex, light_accum_tex2)` before
+   every pass; keep the pair, swap at the same points and read back from
+   the pair's current `[0]` — which texture that is depends on the bounce
+   parity and on whether the denoiser ran (`bake.ts`).
+8. A push constant Godot reuses across draws carries fields over
+   (M5). The seam blend's triangle pass gets the first line draw's
+   `uv_offset` because nothing resets it. Reproduce the *schedule* — every
+   field of every draw — in a pure plan function and unit-test that, rather
+   than re-deriving values at the draw site.
+9. The Params ring holds one submit's writes. A stage that writes more than
+   the ring's capacity (the seam blend: up to ten push constants per atlas
+   layer) must submit, `await` and `markSynced()` in between — the writes
+   happen at encode time, so a slot is only stable until the ring reuses it.
 
 ## 5. WebGPU-specific hazards (the §5 of the research report, expanded)
 
@@ -284,6 +303,30 @@ flow stage by stage. When wiring a new kernel:
 23. **Tint rejects swizzle compound assignment.** `sh_accum[j].rgb += light`
     does not compile ("cannot assign to value with type 'vec3<f32>'"); write
     the whole vector — `sh_accum[j] = vec4<f32>(sh_accum[j].rgb + …, sh_accum[j].a)`.
+24. **A seam line covers a half-open run of texels (on the verification
+    box).** The seam lines are axis-aligned through texel centers; SwiftShader
+    draws the texel where such a line *starts* and every texel whose diamond
+    it *leaves*, but not the one where it ends on its center. The first
+    model of the seam blend assumed both ends and the debug bake showed
+    exactly the texels at the larger-coordinate end of every line unpainted
+    (13 of 236). The self-check's `lineFragments` is half-open toward the
+    larger coordinate; a hardware rasterizer may differ at those texels
+    (§9.12) — allow them in a golden comparison.
+25. **The debug flag shows the mask.** With `debug` set the triangle pass
+    outputs (1, 0, 1, **1**): an alpha of 1 overrides its blend factor of 0,
+    so every chart texel the seam lines did not reach turns magenta. Useful
+    — the depth mask becomes a picture — but not what a reading of the
+    blend state suggests.
+26. **The storage format is part of the binding type.** One WGSL module
+    cannot bind a `texture_storage_2d_array` to two formats, so a kernel
+    Godot runs over rgba16f lightmaps *and* rgba8 shadowmasks is two
+    modules here (ADR-0019); keep the body in an include so the port exists
+    once and the twins are three lines each.
+27. **A shadowmask needs a dynamic directional light.** Godot decides after
+    the atlas layout (`p_bake_shadowmask = false` + `WARN_PRINT`) and indexes
+    the *type-sorted* light list afterwards; the bake parameters are written
+    between the two. Do both where Godot does, or `shadowmask_light_idx`
+    points at the wrong light.
 
 ## 6. Memory & performance notes
 
@@ -301,10 +344,15 @@ flow stage by stage. When wiring a new kernel:
   the `low` preset (≈ 400 k covered texels × 32 shadow rays, one submit per
   512² region); the nine micro-scenes ≈ 1 min in total. The whole M4
   fixture bake on the demo page — G-buffer, direct light, one bounce of
-  32 rays per texel, 406 probes × 64 rays — takes ≈ 400 s on that box, and
-  its 23 micro-scenes (27 bakes, each preceded by its own small G-buffer
-  bake) a few minutes: `--stage m4` is a ten-minute round trip,
-  `--scenes-only` the cheap one. The cost is in the
+  32 rays per texel, 406 probes × 64 rays — takes ≈ 400 s on that box; the
+  M5 stage — the same plus the seamed platform and the finishing passes,
+  the JNLM denoiser over ≈ 446 k lit texels at range 8 included — ≈ 507 s.
+  Of the micro-scene sets, M4's 23 (27 bakes, each preceded by its own
+  small G-buffer bake) take a few minutes and M5's 12 checks (a dozen
+  small bakes plus their G-buffers, then the JS models over the readbacks)
+  ≈ 45 s: `--stage m4` is
+  a ten-minute round trip, `--stage m5` nine, and `--scenes-only` the
+  cheap one for both. The cost is in the
   shadow rays, so a micro-scene is the cheap way to probe a kernel path and
   the fixture bake is the expensive confirmation.
 - Upstream's soft-shadow early inference (§9.2) means only the first half of
@@ -317,7 +365,9 @@ flow stage by stage. When wiring a new kernel:
 **Step 0 — no GPU needed (run this first).** `python3 tools/verify-demo-remote.py`
 (after `npm run build:demo`) runs the demo's M2 stage on the verification
 box's chrome-headless-shell with SwiftShader WebGPU and checks the result
-*analytically*. `--stage m2` (default) checks the G-buffer against the
+*analytically* — and `--stage m5` the finishing passes against a model of
+each kernel (`tools/selfcheck/m5-finishing-passes.js`; `--scenes-only` ≈ a
+minute, the fixture's bake ≈ nine). `--stage m2` (default) checks the G-buffer against the
 fixture geometry: wall positions exact to < 0.01 texel, the edge-expansion
 ring covered without bleed, and the un-occlusion mask predicted for every
 floor texel. `--stage m3` checks the direct lightmap against closed-form
@@ -389,6 +439,49 @@ about 2 minutes): a slower bake from the button is not a regression.
    the half-traced soft shadows, silhouette light leaks and junction leaks
    are all *upstream* behavior the port reproduces. Our `lightSource`
    readback is the texture that dump comes from.
+7. **The M5 parity check, side by side in the demo** (the exit criterion of
+   the milestone; needs the GPU machine only for Godot's side). Godot's
+   finished lightmap is `5_blendseams<slice>.exr` — `light_accum_tex` after
+   BLEND SEAMS, the texture our `bakeLightmap().lightmap[slice]` reads back.
+   To line the two up:
+
+   - Bake the *same* scene: `demos/cornell/src/fixture.ts` plus the seamed
+     platform of the M5 card — nine wall/box/lamp meshes in that order and
+     the platform last, each with its `lightmap_size_hint` (256², 128²,
+     64², 128²) and explicit UV2; the same omni and directional light. With
+     the meshes added in the same order, the same size hints and the same
+     maximum texture size, the atlas layout is Godot's own (M1's packer was
+     verified against the C++), so slice `i` and texel `(x, y)` mean the
+     same thing on both sides.
+   - The same options as the demo card: `LightmapGI.quality` Low (32 rays),
+     the card's bounce count, `max_texture_size` 1024, `bias` 0.01 (Godot's
+     node default is 0.0005), denoiser on with `denoiser_strength` 1.0 and
+     `denoiser_range` 8 (node defaults 0.1 and 10), directional SH off,
+     supersampling off, no environment. Mind the albedo color space: the
+     demo's `baseColor` is linear light, rasterized by the port's own
+     CPU gbuffer, where Godot renders its materials for the lightmapper
+     with the real renderer — check what Godot stores for the same value
+     before comparing, since a constant factor across the whole atlas
+     points at exactly this.
+   - Export each `5_blendseams<slice>.exr` as a PNG with linear values
+     clipped at 1 — in Godot, `Image.load_from_file(…).save_png(…)` — and
+     load the PNGs into the M5 card's *Compare with a native bake* input in
+     slice order. The card shows the native slice, ours clipped the same
+     way, and `|ours − native| × 4`, with the mean and largest deviation
+     over the lit texels.
+
+   What to expect from a correct port: the two *un*-finished lightmaps
+   differ slightly everywhere (a hardware rasterizer snaps vertices to a
+   finer grid than SwiftShader, §9.8, so each texel's rays start a little
+   differently), and after the denoiser that is a low, unstructured
+   difference — a few bytes per channel on average. Differences that
+   *cluster* mean something: along shadow edges, a different light size or
+   ray count; along seam lines, the line-coverage rule of §9.12 (one texel
+   at the end of a seam line); a constant offset everywhere, the exposure
+   or the albedo color space; a one-texel shift, a dilate that does not
+   behave as §9.11 describes on one of the two sides. Everything above 1.0
+   is clipped on both sides: compare HDR values with the rgbah download and
+   the EXR themselves if that matters.
 
 ## 8. Reviewer checklist (for humans reviewing agent PRs)
 
@@ -407,13 +500,17 @@ in `lm_compute.glsl` and in the CPU grid plot at the pinned commit (the
 first two are still in upstream's `4.6` branch); §9.6–9.10, met by the
 indirect pass (M4), are places where the lightmapper's arithmetic behaves
 in ways nobody planned — some defects, some just consequences — and one
-(§9.8) is the platform's rather than Godot's. All of it is reproduced on
-purpose, marked `// GODOT-QUIRK:` in the kernels, and pinned — by
-`tools/selfcheck/m3-direct-light.js` for 9.1–9.3, by
-`tools/selfcheck/m4-indirect-light.js` for 9.6–9.10 — so that a change is
-deliberate (ADR-0016). They are listed here because anyone comparing against
-native Godot will meet them, and because an analytic check that ignores
-them fails for reasons that are not bugs.
+(§9.8) is the platform's rather than Godot's. §9.11 and §9.13, met by the
+finishing passes (M5), are of the same two kinds in `lm_compute.glsl#dilate`
+and in the BLEND SEAMS block of `bake()`; §9.12 is the platform's again —
+a software rasterizer's rule for the end of a line. All of it is reproduced
+on purpose, marked `// GODOT-QUIRK:` in the kernels and the driver, and
+pinned — by `tools/selfcheck/m3-direct-light.js` for 9.1–9.3, by
+`tools/selfcheck/m4-indirect-light.js` for 9.6–9.10, by
+`tools/selfcheck/m5-finishing-passes.js` for 9.11–9.13 — so that a change
+is deliberate (ADR-0016). They are listed here because anyone comparing
+against native Godot will meet them, and because an analytic check that
+ignores them fails for reasons that are not bugs.
 
 **9.1 — no direct shadows on surfaces facing straight down.**
 `trace_direct_light` builds its anti-aliasing frame with
@@ -580,3 +677,63 @@ inside its two boxes read 0.01–0.09, the shadowed floor under them.
 `probeCoplanarFloor` pins the effect against the bottom's exact solid
 angle (a cap-like pyramid: a fraction 0.347 of the sphere for a 1.4 × 1.4
 square 0.25 below the probe).
+
+**9.11 — the dilate replaces every lit texel that has a lit neighbour.**
+`MODE_DILATE` starts from the texel's own color, then scans the eight
+directions at radius 1 … 4 and, at the first lit neighbour (alpha > 0.5),
+*assigns its color* — before it ever checks whether the texel itself was
+lit:
+
+```glsl
+vec4 texel_color = texelFetch(source_light, atlas_pos, …);
+for (radius …) {
+    for (i in 8 directions) { … if (neighbor_color.a > 0.5) { texel_color = neighbor_color; break; } }
+    if (texel_color.a > 0.5) break;   // true for a lit texel — AFTER it was overwritten
+}
+```
+
+The check that was meant to spare lit texels reads the overwritten value.
+So a lit texel with a lit LEFT neighbour ends up with that neighbour's
+light; at a chart's left edge (no left neighbour) it takes the one above
+if that is lit, else the one to the right. The finished lightmap is the
+baked one shifted one texel sideways wherever a chart is more than one
+texel wide — with lightmap texels small against a scene it passes for a
+slight blur. The port keeps it (the reference kernel `lm_dilate.wgsl`
+reproduced it from M0 on) and the self-check pins it: `dilateExact` compares the kernel's output
+with the model of these loops bit for bit — 4,096 texels, of which 992 lit
+ones took their left neighbour's light and 451 empty ones were filled —
+and on the fixture the coverage of all 1,048,576 texels after the dilate
+is the predicted set. Godot's `5_dilated_*.png` debug dump is taken from
+the *source* of the dilate and therefore shows the un-shifted lightmap;
+`5_blendseams*` the shifted one.
+
+**9.12 — a seam line covers a half-open run of texels (the verification
+box).** The seam lines of BLEND SEAMS run through texel centers (the chart
+edge minus the driver's half pixel). SwiftShader, the verification box's
+rasterizer, draws the texel where such a line *starts* and every texel
+whose diamond it *leaves*, but not the one where it ends on its center:
+the larger-coordinate end of every seam line is missing one texel. The
+first model of the seam blend drew both ends; the debug bake left exactly
+those 13 of 236 predicted fragments unpainted. Whether a hardware
+rasterizer does the same is not known here — the diamond exit rule leaves
+it to the endpoints' exact position — so this is the platform's behavior,
+not Godot's, and a golden comparison should allow one texel at the end of
+each seam line. The self-check's `lineFragments` is half-open toward the
+larger coordinate; with that, the debug bake's 223 painted texels and 609
+masked ones match exactly.
+
+**9.13 — the seam blend blends every shifted draw with 0.5, under a mask
+that inherits the lines' half-pixel offset.** Two properties of
+`bake()`'s BLEND SEAMS block, both from reusing one
+`RasterSeamsPushConstant` across the draws of a layer. (a) The eight
+shifted line draws set `uv_offset` from `uv_offsets[j]` but their `blend`
+from `uv_offsets[0].z` — the 0.2 and 0.1 the table carries are never used;
+every draw blends half-and-half. (b) The triangle pass between the line
+draws sets only `base_index` and `blend`; its `uv_offset` is still the
+first line draw's `(-0.5/atlas)`. That is what makes it the depth mask of
+the G-buffer's fill coverage — the raster pass uses the same offset — and
+so keeps the shifted lines out of chart interiors. Both are reproduced by
+the port's schedule (`planSeamBlendPasses`, stages/blendseams.ts) and
+pinned by its unit test and by the self-check's seam scenes. A third
+thing to know when looking: with the push constant's `debug` flag set the
+triangle pass turns magenta, since its debug output has alpha 1 (§5.25).
