@@ -8,7 +8,10 @@ threshold above what the region contains), so it is pinned here, together
 with the rule that every failed criterion prints its reason. For M4 the
 same goes for the probe bookkeeping: the first fixture classification
 counted the lattice probes inside the solid boxes as "inside the room" and
-would have failed a correct bake for their being black.
+would have failed a correct bake for their being black. For M5 it is the
+parameter-set check: it counted the SH scene's checksum too and could never
+fire — the check that two denoiser settings giving the same lightmap means
+one of them never reached the kernel.
 
 Run: python3 -m unittest tools.selfcheck.test_verdict   (or directly)
 """
@@ -312,6 +315,148 @@ class CheckM3(unittest.TestCase):
         self.assertIn("only 1 columns", out)
 
 
+def m5_report():
+    """A report in the exact shape tools/selfcheck/m5-finishing-passes.js produces, all green.
+
+    The numbers are the verification box's run: the fixture at low quality
+    with one bounce and the denoiser on (atlas 1024×512 × 2 slices plus the
+    seamed platform: 229,165 + 183,027 lit texels before the finishing
+    passes, 34,654 padding texels lit by the dilate), and the micro-scenes
+    — where the GPU agreed with the model of each kernel to the last f16
+    unit (one unit on the SH lightmaps) and to the byte on the shadowmasks.
+    """
+    def denoise(name, moved, checksum, checked=4096, max_ulp=0, max_rel=0.0):
+        return {"checked": checked, "mismatches": 0, "maxUlp": max_ulp, "maxRel": max_rel, "worst": None,
+                "ok": True, "moved": moved, "checksum": checksum}
+
+    coverage = {"ok": True, "inside": 420, "outside": 325}
+    scenes = {
+        "dilateExact": {"texels": 4096, "mismatches": 0, "shifted": 992, "filled": 451, "worst": None, "ok": True},
+        "denoise:range3": denoise("range3", 0.138, 8315.9257),
+        "denoise:weak": denoise("weak", 0.134, 8311.8114),
+        "denoise:range1": denoise("range1", 0.097, 8276.2616),
+        "denoise:sh": denoise("sh", 0.114, 27992.5023, checked=16384, max_ulp=1, max_rel=0.000704),
+        "seams:debug": {"checked": 4096, "mismatches": 0, "maxUlp": 0, "maxRel": 0, "worst": None, "yellow": 223,
+                        "magenta": 609, "wrongPaint": 0, "wrongMask": 0, "wrongKeep": 0, "unpainted": [],
+                        "stray": [], "seams": 4, "inapplicable": 0, "coverage": coverage, "ok": True},
+        "seams:blend": {"checked": 446, "mismatches": 0, "maxUlp": 0, "maxRel": 0, "worst": None, "deviations": [],
+                        "blended": 223, "rect": [1, 1], "seams": 4, "inapplicable": 0, "coverage": coverage, "ok": True},
+        "shadowmask:raw": {"checked": 4084, "mismatches": 0, "maxByte": 0, "worst": None, "ok": True,
+                           "unknown": 12, "warnings": []},
+        "shadowmask:denoised": {"checked": 2504, "mismatches": 0, "maxByte": 0, "worst": None, "ok": True},
+        "shadowmask:none": {"shadowmasks": None, "warnings": [
+            "Shadowmask disabled: no directional light with their bake mode set to dynamic exists."], "ok": True},
+        "shadowmask:two": {"slices": 1, "warnings": [
+            "2 directional lights detected for shadowmask baking. Only the first one will be used."], "ok": True},
+    }
+    scenes["seams:full"] = scenes["seams:blend"] | {"deviations": []}
+    return {
+        "gpuErrors": [],
+        "fixture": {
+            "atlas": [1024, 512], "slices": 2, "rayCount": 32, "warnings": [], "shadowmasks": None,
+            "sweepRaw0": {"lit": 229165, "bad": 0, "worst": None},
+            "sweepFinished0": {"lit": 251771, "bad": 0, "worst": None},
+            "sweepRaw1": {"lit": 183027, "bad": 0, "worst": None},
+            "sweepFinished1": {"lit": 195075, "bad": 0, "worst": None},
+            "litSet": {"checked": 1048576, "paddingExpected": 34654, "mismatches": 0, "worst": None},
+            "roughness": {"raw": 0.167, "finished": 0.017, "ratio": 0.1035},
+            "meanLight": {"raw": 1.132, "finished": 1.112},
+        },
+        "scenes": scenes,
+    }
+
+
+class CheckM5(unittest.TestCase):
+    def test_green_report_passes_and_scene_list_matches_the_harness(self):
+        report = m5_report()
+        self.assertEqual(set(report["scenes"]), set(verify.M5_SCENES))
+        self.assertEqual(len(verify.M5_SCENES), 12)
+        ok, out = verdict(verify.check_m5, report)
+        self.assertTrue(ok, out)
+        self.assertNotIn("✗", out)
+        self.assertIn("34654 padding texels lit by the search, 1048576 texels compared, mismatches 0", out)
+        self.assertIn("0.167 un-finished → 0.017 finished (ratio 0.1035)", out)
+        self.assertIn("992 lit texels took their left neighbour (§9.11), 451 padding texels filled", out)
+        self.assertIn("223 texels reached by seam lines, mismatches 0, wrong paint 0, wrong keep 0", out)
+        self.assertIn("4084 bytes against the model, mismatches 0, max 0 byte(s); 12 texels within a quarter texel", out)
+
+    def test_scenes_only_passes_without_a_fixture_and_names_the_skip(self):
+        report = m5_report()
+        report["fixture"] = {"skipped": "no autorun result"}
+        ok, out = verdict(verify.check_m5, report, scenes_only=True)
+        self.assertTrue(ok, out)
+        self.assertIn("fixture: skipped — no autorun result", out)
+        # … but a missing fixture is a failure of the full run.
+        ok, out = verdict(verify.check_m5, report)
+        self.assertFalse(ok)
+        self.assertIn("no autorun result to check", out)
+
+    def test_every_failed_criterion_prints_its_reason(self):
+        def report_with(mutate):
+            if isinstance(mutate, dict):
+                return mutate
+            report = m5_report()
+            mutate(report)
+            return report
+
+        scenes = lambda r: r["scenes"]  # noqa: E731
+        cases = [
+            ("no report", {}, "self-check:"),
+            ("uncaptured GPU error", lambda r: r.update(gpuErrors=["out of memory"]),
+             "uncaptured GPU error during the micro-scene bakes: out of memory"),
+            ("no error listener", lambda r: r.pop("gpuErrors"), "no GPU error listener"),
+            ("NaN sweep", lambda r: r["fixture"]["sweepFinished1"].update(bad=2), "2 bad texels"),
+            ("too few lit", lambda r: r["fixture"]["sweepRaw0"].update(lit=99), "99 lit (needs"),
+            ("lit set mismatch", lambda r: r["fixture"]["litSet"].update(mismatches=3),
+             "lit set: 3 texels are lit / unlit against the dilate's prediction"),
+            ("nothing dilated", lambda r: r["fixture"]["litSet"].update(paddingExpected=0),
+             "the dilate filled no padding texels"),
+            ("not smoothed", lambda r: r["fixture"]["roughness"].update(ratio=0.8),
+             "the denoiser did not smooth the lightmap: neighbour step ratio 0.8"),
+            ("mean moved", lambda r: r["fixture"]["meanLight"].update(finished=1.6),
+             "moved the mean light by +41.3%"),
+            ("scenes threw", lambda r: scenes(r).update(threw="TypeError: x is undefined"),
+             "the micro-scene checks threw: TypeError: x is undefined"),
+            ("missing scene", lambda r: scenes(r).pop("seams:full"), "seams:full: the self-check did not report"),
+            ("dilate disagrees", lambda r: scenes(r)["dilateExact"].update(ok=False), "dilateExact: the pass disagrees"),
+            ("dilate too small", lambda r: scenes(r)["dilateExact"].update(texels=40, shifted=0, filled=0),
+             "dilateExact: too little to prove the search"),
+            ("denoise disagrees", lambda r: scenes(r)["denoise:weak"].update(ok=False, mismatches=12),
+             "denoise:weak: the pass disagrees"),
+            ("denoise copied", lambda r: scenes(r)["denoise:range3"].update(moved=0.0),
+             "denoise:range3: the denoiser moved the light by 0.0"),
+            ("denoise checked little", lambda r: scenes(r)["denoise:sh"].update(checked=100),
+             "denoise:sh: only 100 texels checked"),
+            ("same parameter sets", lambda r: scenes(r)["denoise:weak"].update(checksum=8315.9257),
+             "the denoiser parameter sets give the same lightmap"),
+            ("seams disagree", lambda r: scenes(r)["seams:debug"].update(ok=False, wrongPaint=13),
+             "seams:debug: the pass disagrees"),
+            ("seams too few", lambda r: scenes(r)["seams:blend"].update(blended=5),
+             "seams:blend: only 5 texels are seam fragments"),
+            ("seam count", lambda r: scenes(r)["seams:full"].update(seams=3), "seams:full: 3 seams (the block has four)"),
+            ("shadowmask off by bytes", lambda r: scenes(r)["shadowmask:raw"].update(ok=False, maxByte=200),
+             "shadowmask:raw: the pass disagrees"),
+            ("shadowmask checked little", lambda r: scenes(r)["shadowmask:denoised"].update(checked=20),
+             "shadowmask:denoised: only 20 texels checked"),
+            ("shadowmask warning missing", lambda r: scenes(r)["shadowmask:none"].update(ok=False, warnings=[]),
+             "shadowmask:none: the pass disagrees"),
+        ]
+        for label, mutate, needle in cases:
+            with self.subTest(label):
+                ok, out = verdict(verify.check_m5, report_with(mutate))
+                self.assertFalse(ok)
+                self.assertIn(needle, out)
+
+    def test_one_failed_scene_does_not_hide_the_others(self):
+        report = m5_report()
+        report["scenes"]["dilateExact"].update(ok=False, mismatches=7)
+        ok, out = verdict(verify.check_m5, report)
+        self.assertFalse(ok)
+        # every other scene still gets its line
+        for name in verify.M5_SCENES:
+            self.assertIn(name, out)
+
+
 class CheckM2(unittest.TestCase):
     def test_missing_self_check_fails(self):
         for report in ({}, {"error": "no result"}):
@@ -351,3 +496,16 @@ class QueryAndPoll(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_m5_stage_polls_the_m5_card_and_loads_its_self_check(self):
+        self.assertEqual(verify.STAGE_QUERY["m5"], "autorun=m5&quality=low&bounces=1")
+        poll = verify.poll_js("m5")
+        self.assertIn("pick('m5-status')", poll)
+        self.assertIn("#m5-output h3", poll)
+        self.assertEqual(verify.SELFCHECK_TEXT["m5"], verify.M5_SELFCHECK_JS)
+        self.assertTrue(verify.M5_SELFCHECK_JS.lstrip().startswith("// Analytic self-check of the M5"))
+        self.assertIn("(async () => {", verify.M5_SELFCHECK_JS)
+        self.assertIn("report.gpuErrors", verify.M5_SELFCHECK_JS)
+        self.assertIn("window.__lightmapperLastLightmap", verify.M5_SELFCHECK_JS)
+        # The box needs longer for M5: the fixture's bake plus the denoiser.
+        self.assertGreater(verify.STAGE_DEADLINE["m5"], verify.STAGE_DEADLINE["m4"])

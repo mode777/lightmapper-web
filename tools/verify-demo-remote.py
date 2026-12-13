@@ -18,8 +18,15 @@ SwiftShader WebGPU via CDP, triggers a milestone stage through the demo's
                          and green walls, the probes outside the closed
                          room exactly black) plus micro-scenes against
                          closed-form expectations for every rule of the
-                         path loop, for the panorama mapping and for the
-                         SH probes (tools/selfcheck/m4-indirect-light.js).
+                         path loop, for the panorama mapping and for
+                         the SH probes (tools/selfcheck/m4-indirect-light.js).
+  --stage m5             The finishing passes on micro-scenes against a
+                          model of each kernel — the JNLM denoiser, the
+                          dilate, the seam blend (debug paint and blend),
+                          the shadowmask — plus the autorun bake of the
+                          whole fixture: the lit set after the dilate,
+                          predicted exactly for every texel
+                          (tools/selfcheck/m5-finishing-passes.js).
 
 Why this exists: the project has no GPU in CI (ADR-0011) and WebGPU
 validation errors never throw — invalid pipelines silently produce empty
@@ -31,14 +38,15 @@ Usage (from the repo root, after `npm run build:demo`):
     python3 tools/verify-demo-remote.py [--stage m2|m3|m4] [--screenshot out.png]
     python3 tools/verify-demo-remote.py --url https://mode777.github.io/lightmapper-web/
     python3 tools/verify-demo-remote.py --stage m4 --scenes-only
+    python3 tools/verify-demo-remote.py --stage m5 --scenes-only
 
 The `--url` form skips the upload and checks the *deployed* site instead of a
 local build (run it after the Pages deploy goes green). M3 takes a few minutes
 on software WebGPU (the fixture is ~400k covered texels × 32 shadow rays), M4
-longer (one path per ray on top of the shadow rays). `--scenes-only` (M4)
-skips the fixture bake and runs just the micro-scenes — about a minute, the
-cheap way to probe a kernel path while iterating (the fixture is the
-expensive confirmation).
+longer (one path per ray on top of the shadow rays), M5 longer still (the
+denoiser over ~400k lit texels). `--scenes-only` (M4, M5) skips the fixture
+bake and runs just the micro-scenes — about a minute, the cheap way to probe
+a kernel path while iterating (the fixture is the expensive confirmation).
 
 Environment:
     SSH_HOST, SSH_USER, SSH_PASSWORD   verification box credentials
@@ -83,8 +91,16 @@ FLAGS = [
 # may take on software WebGPU before the run counts as a hang. M4 asks for one
 # bounce (32 paths per texel on top of M3's shadow rays; the micro-scenes
 # cover deeper bounce chains far more cheaply than the fixture would).
-STAGE_QUERY = {"m2": "autorun", "m3": "autorun=m3&quality=low", "m4": "autorun=m4&quality=low&bounces=1"}
-STAGE_DEADLINE = {"m2": 240, "m3": 1800, "m4": 2700}
+# M5 is M4's bake plus the finishing passes on top (the denoiser over every
+# lit texel of the fixture), with the demo's defaults for the rest: denoiser
+# on, the seamed platform in the scene.
+STAGE_QUERY = {
+    "m2": "autorun",
+    "m3": "autorun=m3&quality=low",
+    "m4": "autorun=m4&quality=low&bounces=1",
+    "m5": "autorun=m5&quality=low&bounces=1",
+}
+STAGE_DEADLINE = {"m2": 240, "m3": 1800, "m4": 2700, "m5": 4800}
 
 
 def poll_js(stage: str) -> str:
@@ -299,9 +315,11 @@ M2_SELFCHECK_JS = r"""
 SELFCHECK_FILES = {
     "m3": Path(__file__).parent / "selfcheck" / "m3-direct-light.js",
     "m4": Path(__file__).parent / "selfcheck" / "m4-indirect-light.js",
+    "m5": Path(__file__).parent / "selfcheck" / "m5-finishing-passes.js",
 }
-M3_SELFCHECK_JS = SELFCHECK_FILES["m3"].read_text(encoding="utf-8")
-M4_SELFCHECK_JS = SELFCHECK_FILES["m4"].read_text(encoding="utf-8")
+SELFCHECK_TEXT = {stage: path.read_text(encoding="utf-8") for stage, path in SELFCHECK_FILES.items()}
+M3_SELFCHECK_JS = SELFCHECK_TEXT["m3"]
+M4_SELFCHECK_JS = SELFCHECK_TEXT["m4"]
 
 
 # Runs on the box. stdlib only (no pip / websocket-client there).
@@ -891,6 +909,129 @@ def check_m4(selfcheck: dict, scenes_only: bool = False) -> bool:
     return ok
 
 
+M5_SCENES = (
+    "dilateExact", "denoise:range3", "denoise:weak", "denoise:range1", "denoise:sh",
+    "seams:debug", "seams:blend", "seams:full",
+    "shadowmask:raw", "shadowmask:denoised", "shadowmask:none", "shadowmask:two",
+)
+# A micro-scene's atlas is 64×64; its charts light a few thousand texels.
+M5_MIN_TEXELS = 1000
+# The denoiser must move the light measurably — a kernel that copied its
+# input would still agree with a model of itself — and must not wash it out.
+M5_MOVED = (0.002, 0.5)
+# The seam lines of the block reach a few dozen texels; fewer would mean the
+# blend is not being tested.
+M5_MIN_SEAM_TEXELS = 20
+
+
+def check_m5(selfcheck: dict, scenes_only: bool = False) -> bool:
+    """M5 criteria; prints one line per check. Returns False on any failure."""
+    ok = True
+    if "error" in selfcheck or not selfcheck:
+        print("self-check:", selfcheck or "missing")
+        return False
+
+    def fail(reason: str) -> None:
+        nonlocal ok
+        ok = False
+        print(f"    ✗ {reason}")
+
+    def show_report(c: dict) -> None:
+        w = c.get("worst")
+        if w:
+            print(f"    first mismatch {json.dumps(w)[:260]}")
+
+    for message in selfcheck.get("gpuErrors") or []:
+        fail(f"uncaptured GPU error during the micro-scene bakes: {message}")
+    if "gpuErrors" not in selfcheck:
+        fail("the page exposed no GPU error listener (demo build without __lightmapperDebug.getDevice)")
+
+    fixture = selfcheck.get("fixture") or {}
+    if "slices" not in fixture:
+        if scenes_only:
+            print(f"  fixture: skipped — {fixture.get('skipped', 'missing')} (--scenes-only)")
+        else:
+            print(f"  fixture: {fixture or 'missing'}")
+            fail("no autorun result to check")
+    else:
+        slices = fixture["slices"]
+        print(f"  fixture: atlas {fixture.get('atlas')} × {slices} slice(s), {fixture.get('rayCount')} rays/texel, "
+              f"1 bounce, denoiser on; warnings {fixture.get('warnings')}; shadowmasks {fixture.get('shadowmasks')}")
+        for s in range(slices):
+            for kind, what in (("sweepRaw", "un-finished"), ("sweepFinished", "finished")):
+                c = fixture.get(f"{kind}{s}") or {}
+                print(f"    {what} slice {s}: {c.get('lit')} lit texels, {c.get('bad')} NaN/Inf/negative")
+                if c.get("bad") or (c.get("lit") or 0) < 100000:
+                    fail(f"{what} slice {s}: {c.get('bad')} bad texels, {c.get('lit')} lit (needs 0 bad, ≥ 100000 lit)")
+        lit = fixture.get("litSet") or {}
+        print(f"    lit set after the dilate: {lit.get('paddingExpected')} padding texels lit by the search, "
+              f"{lit.get('checked')} texels compared, mismatches {lit.get('mismatches')}")
+        if lit.get("mismatches"):
+            fail(f"lit set: {lit['mismatches']} texels are lit / unlit against the dilate's prediction")
+            show_report(lit)
+        if not lit.get("paddingExpected"):
+            fail("lit set: the dilate filled no padding texels")
+        rough = fixture.get("roughness") or {}
+        print(f"    mean step between lit neighbours: {rough.get('raw')} un-finished → {rough.get('finished')} "
+              f"finished (ratio {rough.get('ratio')})")
+        if not 0 < (rough.get("ratio") or 0) < 0.5:
+            fail(f"the denoiser did not smooth the lightmap: neighbour step ratio {rough.get('ratio')} (needs 0 … 0.5)")
+        mean = fixture.get("meanLight") or {}
+        raw, fin = mean.get("raw") or 0, mean.get("finished") or 0
+        print(f"    mean light (max channel): {raw} un-finished → {fin} finished")
+        if raw > 0 and abs(fin - raw) > 0.15 * raw:
+            fail(f"the finishing passes moved the mean light by {(fin - raw) / raw:+.1%} (needs within 15 %)")
+
+    scenes = selfcheck.get("scenes") or {}
+    if "threw" in scenes:
+        fail(f"the micro-scene checks threw: {scenes['threw'][:600]}")
+    for name in M5_SCENES:
+        if name not in scenes:
+            fail(f"{name}: the self-check did not report this scene")
+    checksums = {}
+    for name, sc in scenes.items():
+        if name == "threw":
+            continue
+        if not sc.get("ok"):
+            fail(f"{name}: the pass disagrees with the model of its kernel")
+            show_report(sc)
+        if name == "dilateExact":
+            print(f"    {name}: {sc.get('texels')} texels bit for bit, mismatches {sc.get('mismatches')}; "
+                  f"{sc.get('shifted')} lit texels took their left neighbour (§9.11), {sc.get('filled')} padding texels filled")
+            if (sc.get("texels") or 0) < M5_MIN_TEXELS or (sc.get("shifted") or 0) < 50 or (sc.get("filled") or 0) < 50:
+                fail("dilateExact: too little to prove the search (needs ≥ 1000 texels, ≥ 50 shifted, ≥ 50 filled)")
+        elif name.startswith("denoise:"):
+            print(f"    {name}: {sc.get('checked')} texels × rgb against the JNLM model, mismatches {sc.get('mismatches')}, "
+                  f"max {sc.get('maxUlp')} f16 units / {sc.get('maxRel')} relative; light moved {sc.get('moved')}, sum {sc.get('checksum')}")
+            if (sc.get("checked") or 0) < M5_MIN_TEXELS:
+                fail(f"{name}: only {sc.get('checked')} texels checked (needs ≥ {M5_MIN_TEXELS})")
+            if not M5_MOVED[0] < (sc.get("moved") or 0) < M5_MOVED[1]:
+                fail(f"{name}: the denoiser moved the light by {sc.get('moved')} (needs {M5_MOVED[0]} … {M5_MOVED[1]})")
+            checksums[name] = sc.get("checksum")
+        elif name.startswith("seams:"):
+            touched = sc.get("yellow") if name == "seams:debug" else sc.get("blended")
+            detail = (f", wrong paint {sc.get('wrongPaint')}, wrong keep {sc.get('wrongKeep')}" if name == "seams:debug"
+                      else f", max {sc.get('maxUlp')} f16 units")
+            print(f"    {name}: {sc.get('seams')} seams, {touched} texels reached by seam lines, "
+                  f"mismatches {sc.get('mismatches')}{detail}")
+            if (touched or 0) < M5_MIN_SEAM_TEXELS:
+                fail(f"{name}: only {touched} texels are seam fragments (needs ≥ {M5_MIN_SEAM_TEXELS})")
+            if sc.get("seams") != 4:
+                fail(f"{name}: {sc.get('seams')} seams (the block has four)")
+        elif name in ("shadowmask:raw", "shadowmask:denoised"):
+            unknown = f"; {sc.get('unknown')} texels within a quarter texel of the umbra edge left out" if "unknown" in sc else ""
+            print(f"    {name}: {sc.get('checked')} bytes against the model, mismatches {sc.get('mismatches')}, "
+                  f"max {sc.get('maxByte')} byte(s){unknown}")
+            if (sc.get("checked") or 0) < 300:
+                fail(f"{name}: only {sc.get('checked')} texels checked (needs ≥ 300)")
+        else:
+            print(f"    {name}: shadowmasks {sc.get('shadowmasks', sc.get('slices'))}, warnings {sc.get('warnings')}")
+    # denoise:sh counts too: its four layers differ from the single-layer sums.
+    if len(checksums) >= 2 and len(set(checksums.values())) != len(checksums):
+        fail(f"the denoiser parameter sets give the same lightmap: {checksums}")
+    return ok
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--stage", choices=sorted(STAGE_QUERY), default="m2",
@@ -899,11 +1040,11 @@ def main():
     parser.add_argument("--url", default=None,
                         help="check the deployed site at this URL instead of a local build")
     parser.add_argument("--scenes-only", action="store_true",
-                        help="with --stage m4: skip the fixture bake, run only the micro-scenes (about a minute)")
+                        help="with --stage m4 or m5: skip the fixture bake, run only the micro-scenes (about a minute)")
     args = parser.parse_args()
     stage = args.stage
-    if args.scenes_only and stage != "m4":
-        sys.exit("--scenes-only applies to --stage m4 only")
+    if args.scenes_only and stage not in ("m4", "m5"):
+        sys.exit("--scenes-only applies to --stage m4 and --stage m5 only")
 
     for var in ("SSH_HOST", "SSH_USER", "SSH_PASSWORD"):
         if var not in os.environ:
@@ -942,9 +1083,9 @@ def main():
 
         chrome = os.environ.get("CHROME_SHELL_PATH", DEFAULT_CHROME)
         shot_remote = "/tmp/lightmapper-verify.png" if args.screenshot else ""
-        scenes_only = stage == "m4" and args.scenes_only
+        scenes_only = stage in ("m4", "m5") and args.scenes_only
         deadline = 1200 if scenes_only else STAGE_DEADLINE[stage]
-        selfcheck_js = M2_SELFCHECK_JS if stage == "m2" else M3_SELFCHECK_JS if stage == "m3" else M4_SELFCHECK_JS
+        selfcheck_js = SELFCHECK_TEXT.get(stage, M2_SELFCHECK_JS)
         out, err = rrun(
             ssh,
             # The driver serves the build itself (in-process, ephemeral port)
@@ -1021,7 +1162,7 @@ def main():
               "on the ceiling and front wall, box umbra, no NaNs) and on 9 micro-scenes (directional, hard "
               "shadow, spot cone, range cut-off, transparency, light masks, soft-shadow penumbra, and the "
               "up/down-facing shadow asymmetry pinned as an upstream quirk)")
-    else:
+    elif stage == "m4":
         if not check_m4(selfcheck, scenes_only):
             sys.exit("FAIL: indirect light or light probes deviate from the closed-form expectations")
         print("PASS: indirect light and light probes match closed-form expectations"
@@ -1034,6 +1175,17 @@ def main():
               "of the SH lightmaps, zero bounces, and the SH probes: constant panorama, emissive cube, a "
               "single face, the bounce chain for 0–3 bounces, a transparent shell, a probe behind a wall "
               "(the ray-bias cone, and exactly black beyond it) and a probe over a coplanar face)")
+    else:
+        if not check_m5(selfcheck, scenes_only):
+            sys.exit("FAIL: a finishing pass deviates from the model of its kernel")
+        print("PASS: the finishing passes equal the model of their kernels on 12 micro-scene checks: the "
+              "dilate bit for bit (a lit texel takes its left neighbor, §9.11), the JNLM denoiser at three "
+              "parameter sets and on SH lightmaps, the seam blend (exactly the predicted fragments under the "
+              "depth mask, then the blend), and the shadowmask raw (the slab's footprint), denoised, absent "
+              "with its warning, and of the first of two lights"
+              + ("" if scenes_only else "; and on the fixture (low quality, one bounce, denoiser on) every "
+                   "texel's coverage after the dilate is the predicted one, no NaN/Inf/negative, and the "
+                   "denoiser smooths the lightmap"))
 
 
 if __name__ == "__main__":
