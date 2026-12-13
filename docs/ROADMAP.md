@@ -282,7 +282,14 @@ Everything here is unit-testable without a GPU.
       negative texel before or after, every one of the 1,048,576 texels'
       coverage after the dilate as predicted (34,654 padding texels lit),
       the mean step between lit neighbours down from 0.167 to 0.017 and the
-      mean light within 2 % (1.132 → 1.112).
+      mean light within 2 % (1.132 → 1.112). Three full runs agreed on
+      every reported number, and so did a fourth against the deployed Pages
+      site: `--stage m5 --url https://mode777.github.io/lightmapper-web/`
+      passes with the same numbers (2026-12-13), as do `--stage m2`,
+      `--stage m3` and `--stage m4` on that build — the M5 driver work (the
+      light pair handed from stage to stage, the un-occlusion reach with
+      the denoiser off) regressed none of the earlier stages. CI and the
+      Pages deploy of the push are green.
 - Porting findings worth knowing (playbook §9.11, §9.12): the dilate
       replaces every lit texel that has a lit left neighbour with that
       neighbour's light — the finished lightmap is the baked one shifted by
@@ -292,12 +299,13 @@ Everything here is unit-testable without a GPU.
       eight shifted draws), a triangle pass that inherits the line pass's
       half-pixel offset, and a debug flag that paints the depth mask magenta
       are marked in the driver.
-- **Exit criteria:** the analytic checks pass and the kernels equal the
-      *math* on software WebGPU; "denoiser effective" and "seams smooth" are
-      to be verified by a human on the Pages deployment (the M5 card shows
-      the un-finished and the finished lightmap side by side, and paints the
-      seam lines on request). The **visual parity check against a native
-      Godot bake is still open**: it needs a GPU machine. The demo's M5 card
+- **Exit criteria:** the analytic checks pass on the deployed build and
+      the kernels equal the *math* on software WebGPU; "denoiser effective"
+      and "seams smooth" are to be verified by a human on the Pages
+      deployment (the M5 card shows the un-finished and the finished
+      lightmap side by side, and paints the seam lines on request). The
+      **visual parity check against a native Godot bake is still open**: it
+      needs a GPU machine. The demo's M5 card
       loads PNG exports of a native bake next to ours (difference view and
       mean deviation), and the rgbah download is our side of a golden
       comparison (playbook §7).
