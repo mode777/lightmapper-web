@@ -15,6 +15,16 @@
  * Godot's albedo_on_uv2 alpha carries opacity; emission is RGBAH linear.
  * Coverage rule: a texel is written when its center falls inside a
  * triangle (GPU pixel-center rasterization); later triangles win overlaps.
+ *
+ * Textures (M6): Godot rasterizes each surface with its material shader,
+ * so the material's textures are looked up through the mesh's own UV
+ * (`base_uv` in scene_forward_clustered.glsl), interpolated across the
+ * lightmap chart:  albedo ×= baseColorTexture, alpha ×= its alpha,
+ * metallic ×= metallicRoughnessTexture.b, emission ×= emissiveTexture —
+ * the same products `MODE_RENDER_MATERIAL` writes to its albedo / ORM /
+ * emission buffers. Pass the mesh's UV as `Uv2Mesh.uv`; without it a
+ * texture is looked up in UV2 space, as before (textures authored in the
+ * chart's own space).
  */
 
 import { f32ToF16 } from '@lightmapper/core';
@@ -26,11 +36,25 @@ export interface Uv2Mesh {
   positions: Float32Array;
   /** xy per corner in 0–1 chart space (length = triangleCount * 6). */
   uv2: Float32Array;
+  /**
+   * xy per corner: the material's texture coordinates (glTF TEXCOORD_0…),
+   * any range — `material` textures are sampled through them, repeat
+   * wrapping (Godot's default sampler state). Omitted: textures are looked
+   * up in UV2 space, clamped.
+   */
+  uv?: Float32Array;
   triangleCount: number;
 }
 
+/** An rgba8 texture of a material. */
+export interface MaterialTexture {
+  width: number;
+  height: number;
+  data: Uint8Array<ArrayBuffer>;
+}
+
 /** Default material (Godot surfaces without a material bake as white). */
-const DEFAULT_MATERIAL: Readonly<Required<Omit<GltfLikeMaterial, 'baseColorTexture'>>> = {
+const DEFAULT_MATERIAL: Readonly<Required<Pick<GltfLikeMaterial, 'baseColor' | 'metallic' | 'roughness' | 'opacity' | 'emission' | 'emissionEnergy'>>> = {
   baseColor: [1, 1, 1],
   metallic: 0,
   roughness: 1,
@@ -55,6 +79,43 @@ function toRgba8(r: number, g: number, b: number, a: number): [number, number, n
 }
 
 /**
+ * The texture coordinate of a covered texel, interpolated across the
+ * chart: the mesh's own UV when the mesh has one, else the chart UV (the
+ * position the texel-center barycentrics were computed from).
+ */
+function textureCoordinate(
+  mesh: Uv2Mesh,
+  triangle: number,
+  u0: number, v0: number, u1: number, v1: number, u2: number, v2: number,
+  b0: number, b1: number, b2: number,
+): [number, number] {
+  const uv = mesh.uv;
+  if (uv === undefined) {
+    // Clamp into the chart: a texture authored in chart space ends at its edge.
+    return [
+      Math.min(0.999999, Math.max(0, b0 * u0 + b1 * u1 + b2 * u2)),
+      Math.min(0.999999, Math.max(0, b0 * v0 + b1 * v1 + b2 * v2)),
+    ];
+  }
+  const t = triangle * 6;
+  // Repeat wrapping (glTF's and Godot's default): u − floor(u). A
+  // non-finite coordinate reads texel 0 rather than nothing.
+  const tu = b0 * uv[t]! + b1 * uv[t + 2]! + b2 * uv[t + 4]!;
+  const tv = b0 * uv[t + 1]! + b1 * uv[t + 3]! + b2 * uv[t + 5]!;
+  return [
+    Number.isFinite(tu) ? tu - Math.floor(tu) : 0,
+    Number.isFinite(tv) ? tv - Math.floor(tv) : 0,
+  ];
+}
+
+/** The nearest texel of an rgba8 texture at a texture coordinate in 0–1 (no allocation; returns an index into `data`). */
+function nearestTexel(tex: MaterialTexture, u: number, v: number): number {
+  const x = Math.min(tex.width - 1, Math.floor(u * tex.width));
+  const y = Math.min(tex.height - 1, Math.floor(v * tex.height));
+  return (y * tex.width + x) * 4;
+}
+
+/**
  * Render one mesh's albedo/emission-on-UV2 images at the given lightmap
  * size (the `bake_render_uv2` replacement — see header).
  */
@@ -68,28 +129,23 @@ export function renderMaterialOnUv2(
   const albedo = new Uint8Array(width * height * 4);
   const emission = new Uint16Array(width * height * 4);
 
-  const diffuse: [number, number, number] = [
-    m.baseColor[0] * (1 - m.metallic),
-    m.baseColor[1] * (1 - m.metallic),
-    m.baseColor[2] * (1 - m.metallic),
-  ];
-  const emissive: [number, number, number] = [
-    m.emission[0] * m.emissionEnergy,
-    m.emission[1] * m.emissionEnergy,
-    m.emission[2] * m.emissionEnergy,
-  ];
+  const color: [number, number, number] = m.baseColor;
+  const emissive: [number, number, number] = m.emission;
+  const energy = m.emissionEnergy;
   const tex = m.baseColorTexture;
   const texData = tex?.data;
-  const texW = tex?.width ?? 1;
-  const texH = tex?.height ?? 1;
+  const mr = m.metallicRoughnessTexture;
+  const mrData = mr?.data;
+  const em = m.emissiveTexture;
+  const emData = em?.data;
 
   for (let t = 0; t < mesh.triangleCount; t++) {
-    const u0 = mesh.uv2[t * 6 + 0];
-    const v0 = mesh.uv2[t * 6 + 1];
-    const u1 = mesh.uv2[t * 6 + 2];
-    const v1 = mesh.uv2[t * 6 + 3];
-    const u2 = mesh.uv2[t * 6 + 4];
-    const v2 = mesh.uv2[t * 6 + 5];
+    const u0 = mesh.uv2[t * 6 + 0]!;
+    const v0 = mesh.uv2[t * 6 + 1]!;
+    const u1 = mesh.uv2[t * 6 + 2]!;
+    const v1 = mesh.uv2[t * 6 + 3]!;
+    const u2 = mesh.uv2[t * 6 + 4]!;
+    const v2 = mesh.uv2[t * 6 + 5]!;
 
     // Triangle bbox in texel space (UV maps linearly onto the image).
     const minX = Math.max(0, Math.floor(Math.min(u0, Math.min(u1, u2)) * width));
@@ -122,38 +178,54 @@ export function renderMaterialOnUv2(
         if (!inside) {
           continue;
         }
+        // Barycentric weights of the texel center in the chart triangle.
+        const b0 = area !== 0 ? w0 / area : 0;
+        const b1 = area !== 0 ? w1 / area : 0;
+        const b2 = area !== 0 ? w2 / area : 0;
+
         const idx = (y * width + x) * 4;
-        if (texData === undefined) {
-          const rgba = toRgba8(diffuse[0], diffuse[1], diffuse[2], m.opacity);
-          albedo[idx] = rgba[0];
-          albedo[idx + 1] = rgba[1];
-          albedo[idx + 2] = rgba[2];
-          albedo[idx + 3] = rgba[3];
-        } else {
-          // Barycentric interpolation of the chart UV (== the texture's own
-          // UV here — the texture is authored in the same UV2 space).
-          const b0 = area !== 0 ? w0 / area : 0;
-          const b1 = area !== 0 ? w1 / area : 0;
-          const b2 = area !== 0 ? w2 / area : 0;
-          const tu = Math.min(0.999999, Math.max(0, b0 * u0 + b1 * u1 + b2 * u2));
-          const tv = Math.min(0.999999, Math.max(0, b0 * v0 + b1 * v1 + b2 * v2));
-          const tx = Math.min(texW - 1, Math.floor(tu * texW));
-          const ty = Math.min(texH - 1, Math.floor(tv * texH));
-          const tidx = (ty * texW + tx) * 4;
-          const rgba = toRgba8(
-            (texData[tidx] / 255) * diffuse[0],
-            (texData[tidx + 1] / 255) * diffuse[1],
-            (texData[tidx + 2] / 255) * diffuse[2],
-            (texData[tidx + 3] / 255) * m.opacity,
-          );
-          albedo[idx] = rgba[0];
-          albedo[idx + 1] = rgba[1];
-          albedo[idx + 2] = rgba[2];
-          albedo[idx + 3] = rgba[3];
+        // albedo × (1 − metallic); metallic × its texture's blue channel.
+        let metallic = m.metallic;
+        if (mrData !== undefined) {
+          const [tu, tv] = textureCoordinate(mesh, t, u0, v0, u1, v1, u2, v2, b0, b1, b2);
+          metallic *= mrData[nearestTexel(mr!, tu, tv) + 2]! / 255;
         }
-        emission[idx] = f32ToF16(emissive[0]);
-        emission[idx + 1] = f32ToF16(emissive[1]);
-        emission[idx + 2] = f32ToF16(emissive[2]);
+        const diffuse = 1 - metallic;
+        const kr = color[0] * diffuse;
+        const kg = color[1] * diffuse;
+        const kb = color[2] * diffuse;
+        // The material's albedo: base color × base color texture, with its alpha.
+        let ar = kr;
+        let ag = kg;
+        let ab = kb;
+        let a = m.opacity;
+        if (texData !== undefined) {
+          const [tu, tv] = textureCoordinate(mesh, t, u0, v0, u1, v1, u2, v2, b0, b1, b2);
+          const ti = nearestTexel(tex!, tu, tv);
+          ar = (texData[ti]! / 255) * kr;
+          ag = (texData[ti + 1]! / 255) * kg;
+          ab = (texData[ti + 2]! / 255) * kb;
+          a = (texData[ti + 3]! / 255) * m.opacity;
+        }
+        const rgba = toRgba8(ar, ag, ab, a);
+        albedo[idx] = rgba[0];
+        albedo[idx + 1] = rgba[1];
+        albedo[idx + 2] = rgba[2];
+        albedo[idx + 3] = rgba[3];
+        // emission × energy × emissive texture.
+        let er = emissive[0];
+        let eg = emissive[1];
+        let eb = emissive[2];
+        if (emData !== undefined) {
+          const [tu, tv] = textureCoordinate(mesh, t, u0, v0, u1, v1, u2, v2, b0, b1, b2);
+          const ei = nearestTexel(em!, tu, tv);
+          er *= emData[ei]! / 255;
+          eg *= emData[ei + 1]! / 255;
+          eb *= emData[ei + 2]! / 255;
+        }
+        emission[idx] = f32ToF16(er * energy);
+        emission[idx + 1] = f32ToF16(eg * energy);
+        emission[idx + 2] = f32ToF16(eb * energy);
         emission[idx + 3] = 0;
       }
     }

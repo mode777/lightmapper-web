@@ -103,3 +103,102 @@ describe('renderMaterialOnUv2', () => {
     expect(images.albedo.data[idx + 3]).toBe(255);
   });
 });
+
+/** A full-chart quad whose texture coordinates are its chart coordinates flipped in v. */
+function vFlippedUv(): Float32Array {
+  return new Float32Array([0, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 0]);
+}
+
+/** An 8-bit image split top / bottom: `top` above the middle row, `bottom` below. */
+function splitTexture(top: number[], bottom: number[], width = 2, height = 2): { width: number; height: number; data: Uint8Array<ArrayBuffer> } {
+  const data = new Uint8Array(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      data.set(top, (y * width + x) * 4);
+      if (y >= height / 2) data.set(bottom, (y * width + x) * 4);
+    }
+  }
+  return { width, height, data };
+}
+
+describe('renderMaterialOnUv2 — material textures through the mesh UV (M6)', () => {
+  const red = [255, 0, 0, 255];
+  const green = [0, 255, 0, 255];
+
+  it('a mesh without UV looks its texture up in chart space, clamped (the M2 behavior)', () => {
+    const images = renderMaterialOnUv2(fullQuad(), { baseColorTexture: splitTexture(red, green) }, { width: 8, height: 8 });
+    const at = (u: number, v: number): readonly number[] => {
+      const i = (Math.floor(v * 8) * 8 + Math.floor(u * 8)) * 4;
+      return [images.albedo.data[i]!, images.albedo.data[i + 1]!];
+    };
+    expect(at(0.5, 0.25)).toEqual([255, 0]); // chart top = texture top
+    expect(at(0.5, 0.75)).toEqual([0, 255]);
+  });
+
+  it('a mesh with UV samples its texture through that UV, interpolated across the chart', () => {
+    const mesh = { ...fullQuad(), uv: vFlippedUv() };
+    const images = renderMaterialOnUv2(mesh, { baseColorTexture: splitTexture(red, green) }, { width: 8, height: 8 });
+    const at = (u: number, v: number): readonly number[] => {
+      const i = (Math.floor(v * 8) * 8 + Math.floor(u * 8)) * 4;
+      return [images.albedo.data[i]!, images.albedo.data[i + 1]!];
+    };
+    // The UV flips v: the chart's top row reads the texture's bottom half.
+    expect(at(0.5, 0.25)).toEqual([0, 255]);
+    expect(at(0.5, 0.75)).toEqual([255, 0]);
+    // …and the texture's alpha still carries the opacity.
+    expect(images.albedo.data[3 + 0 * 4]).toBe(255);
+  });
+
+  it('UV outside 0–1 repeats, like glTF’s and Godot’s default sampler', () => {
+    // A 2×2 texture of four colors: red, green (top row), blue, white (bottom).
+    const tex = {
+      width: 2,
+      height: 2,
+      data: new Uint8Array([255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255]),
+    };
+    // UV spanning 0–2 in both axes: every 2×2 block of the 8×8 chart is one whole texture.
+    const mesh = { ...fullQuad(), uv: new Float32Array([0, 0, 2, 0, 2, 2, 0, 0, 2, 2, 0, 2]) };
+    const images = renderMaterialOnUv2(mesh, { baseColorTexture: tex }, { width: 8, height: 8 });
+    const at = (x: number, y: number): string => Array.from(images.albedo.data.subarray((y * 8 + x) * 4, (y * 8 + x) * 4 + 3)).join(',');
+    // The texture repeats in both directions: the same 2×2 pattern in every block.
+    for (const [x, y, want] of [
+      [1, 1, '255,0,0'],
+      [3, 1, '0,255,0'],
+      [1, 3, '0,0,255'],
+      [3, 3, '255,255,255'],
+      [5, 1, '255,0,0'],
+      [7, 1, '0,255,0'],
+      [1, 5, '255,0,0'],
+      [7, 7, '255,255,255'],
+    ] as const) {
+      expect(at(x, y), `texel ${x},${y}`).toBe(want);
+    }
+  });
+
+  it('a metallic-roughness texture scales metallic per texel: albedo × (1 − metallic × blue)', () => {
+    // Blue 255 on the left half of the texture, 0 on the right; metallic 1.
+    const mr = splitTexture([0, 0, 255, 255], [0, 0, 255, 255], 2, 1);
+    mr.data.set([0, 0, 0, 255], 4); // right texel: blue 0
+    const images = renderMaterialOnUv2(fullQuad(), { baseColor: [1, 1, 1], metallic: 1, metallicRoughnessTexture: mr }, { width: 8, height: 8 });
+    const left = (3 * 8 + 2) * 4;
+    const right = (3 * 8 + 5) * 4;
+    expect([images.albedo.data[left]!, images.albedo.data[left + 3]!]).toEqual([0, 255]); // fully metallic: no diffuse, still opaque
+    expect([images.albedo.data[right]!, images.albedo.data[right + 3]!]).toEqual([255, 255]);
+  });
+
+  it('an emissive texture is multiplied into emission × energy', () => {
+    const half = splitTexture([255, 255, 255, 255], [0, 0, 0, 255], 1, 2); // white top, black bottom
+    const images = renderMaterialOnUv2(fullQuad(), { emission: [1, 0.5, 0.25], emissionEnergy: 2, emissiveTexture: half }, { width: 8, height: 8 });
+    const top = (1 * 8 + 4) * 4;
+    const bottom = (6 * 8 + 4) * 4;
+    expect([f16ToF32(images.emission.data[top]!), f16ToF32(images.emission.data[top + 1]!), f16ToF32(images.emission.data[top + 2]!)]).toEqual([2, 1, 0.5]);
+    expect([f16ToF32(images.emission.data[bottom]!), f16ToF32(images.emission.data[bottom + 1]!)]).toEqual([0, 0]);
+  });
+
+  it('opacity is the material’s × the base color texture’s alpha', () => {
+    const tex = splitTexture([255, 255, 255, 128], [255, 255, 255, 255], 1, 2);
+    const images = renderMaterialOnUv2(fullQuad(), { opacity: 0.5, baseColorTexture: tex }, { width: 8, height: 8 });
+    expect(images.albedo.data[(1 * 8 + 4) * 4 + 3]).toBe(Math.round(0.5 * (128 / 255) * 255)); // 64
+    expect(images.albedo.data[(6 * 8 + 4) * 4 + 3]).toBe(128);
+  });
+});

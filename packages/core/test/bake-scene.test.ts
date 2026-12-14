@@ -168,3 +168,25 @@ describe('BakeScene lights / environment / probes', () => {
     expect(() => scene.addProbe([Number.NaN, 0, 0])).toThrow(TypeError);
   });
 });
+
+describe('BakeScene — the material’s texture coordinates (M6)', () => {
+  it('rejects a uv that does not match the vertex count', () => {
+    const scene = new BakeScene();
+    expect(() => scene.addMesh({ positions: new Float32Array(9), uv: new Float32Array(4) })).toThrow(/uv length 4 does not match vertex count 3/);
+  });
+
+  it('expands uv to the triangle soup beside uv2, following the indices', () => {
+    const scene = new BakeScene();
+    scene.addMesh({
+      positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+      indices: new Uint32Array([2, 1, 0]),
+      uv: new Float32Array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6]),
+    });
+    const mesh = scene.resolveMesh(0);
+    expect(mesh.uv).toEqual(new Float32Array([0.5, 0.6, 0.3, 0.4, 0.1, 0.2]));
+    // A mesh without uv resolves to undefined, not to an empty array.
+    const bare = new BakeScene();
+    bare.addMesh({ positions: new Float32Array(9) });
+    expect(bare.resolveMesh(0).uv).toBeUndefined();
+  });
+});

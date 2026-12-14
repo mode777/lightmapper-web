@@ -50,11 +50,18 @@ export interface EmissionOnUv2Image {
  * Minimal glTF-like material consumed by `@lightmapper/gbuffer` (M2) to
  * render `albedoOnUv2` / `emissionOnUv2` when those are not supplied
  * directly. Godot's equivalent input is the mesh's material RID.
+ *
+ * The texture products are those of Godot's bake pass
+ * (`bake_render_uv2`, `MODE_RENDER_MATERIAL`): albedo = baseColor ×
+ * baseColorTexture, alpha = opacity × its alpha, metallic ×=
+ * metallicRoughnessTexture.b, emission = emission × emissionEnergy ×
+ * emissiveTexture. Textures are looked up through the mesh's own UV
+ * (`MeshInput.uv`), or in UV2 space where the mesh has none.
  */
 export interface GltfLikeMaterial {
   /** Linear base color; defaults to white. */
   baseColor?: ColorRgb;
-  /** Base color texture (rgba8, sRGB-decoded by the supplier); optional. */
+  /** Base color texture (rgba8, sRGB-decoded by the supplier); optional. Its alpha is the surface's opacity. */
   baseColorTexture?: { width: number; height: number; data: Uint8Array<ArrayBuffer> };
   /** 0–1; metallic surfaces contribute no diffuse albedo. Default 0. */
   metallic?: number;
@@ -66,6 +73,10 @@ export interface GltfLikeMaterial {
   emission?: ColorRgb;
   /** Emission multiplier. Default 1. */
   emissionEnergy?: number;
+  /** Metallic-roughness texture (rgba8, linear; glTF `metallicRoughnessTexture`): its blue channel scales `metallic`. Optional. */
+  metallicRoughnessTexture?: { width: number; height: number; data: Uint8Array<ArrayBuffer> };
+  /** Emissive texture (rgba8, sRGB-decoded by the supplier; glTF `emissiveTexture`); multiplied into the emission. Optional. */
+  emissiveTexture?: { width: number; height: number; data: Uint8Array<ArrayBuffer> };
 }
 
 /**
@@ -93,8 +104,21 @@ export interface MeshInput {
   normals?: Float32Array;
   /** Triangle-list indices into the vertex arrays; sequential if omitted. Clockwise = front face. */
   indices?: Uint32Array;
-  /** xy per vertex, lightmap UVs in 0–1 chart space; unwrapped in M1 if omitted. */
+  /**
+   * xy per vertex, lightmap UVs in 0–1 chart space. A bake refuses a mesh
+   * without them (`meshMissingUv2`): Godot's lightmapper receives UV2 from
+   * the mesh too — its importer generates them (`@lightmapper/io` does the
+   * same for glTF, `@lightmapper/unwrap` for anything else).
+   */
   uv2?: Float32Array;
+  /**
+   * xy per vertex: the material's texture coordinates (glTF TEXCOORD_0).
+   * `material` textures are sampled through them, interpolated across each
+   * lightmap chart — the way Godot's `bake_render_uv2` rasterizes a
+   * surface's UV beside its UV2. Without them a texture is sampled in UV2
+   * space.
+   */
+  uv?: Float32Array;
   /** World units per lightmap texel — unwrap/packing hint (Godot `texel_size`). Default 0.2. */
   texelSize?: number;
   /**

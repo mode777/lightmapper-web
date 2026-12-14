@@ -391,7 +391,7 @@ export type BakeLightmapResult =
 
 /** Render one mesh's albedo/emission-on-UV2 images (bake_render_uv2 replacement). */
 type MaterialRenderer = (
-  mesh: { positions: Float32Array; uv2: Float32Array; triangleCount: number },
+  mesh: { positions: Float32Array; uv2: Float32Array; uv?: Float32Array; triangleCount: number },
   material: unknown,
   size: { width: number; height: number },
 ) => MeshAtlasImages;
@@ -693,7 +693,7 @@ async function runBake(
       throw new LightmapTooSmall(); // Godot: BAKE_ERROR_LIGHTMAP_TOO_SMALL
     }
     return renderMaterial(
-      { positions: mesh.positions, uv2: mesh.uv2!, triangleCount: mesh.triangleCount },
+      { positions: mesh.positions, uv2: mesh.uv2!, uv: mesh.uv, triangleCount: mesh.triangleCount },
       mesh.material,
       size,
     );

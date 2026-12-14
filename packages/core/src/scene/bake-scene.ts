@@ -38,8 +38,10 @@ export interface ResolvedMesh {
   positions: Float32Array;
   /** xyz per corner; user-supplied or flat-computed. */
   normals: Float32Array;
-  /** xy per corner in 0-1 chart space, or undefined when unwrap is pending. */
+  /** xy per corner in 0-1 chart space; undefined when the mesh has none (a bake refuses it). */
   uv2: Float32Array | undefined;
+  /** xy per corner: the material's texture coordinates, or undefined when the mesh has none. */
+  uv: Float32Array | undefined;
   triangleCount: number;
   texelSize: number;
   lightmapSizeHint: [number, number] | undefined;
@@ -81,6 +83,9 @@ export class BakeScene {
     }
     if (mesh.uv2 !== undefined && mesh.uv2.length !== vertexCount * 2) {
       throw new TypeError(`addMesh: uv2 length ${mesh.uv2.length} does not match vertex count ${vertexCount} (need 2 floats per vertex)`);
+    }
+    if (mesh.uv !== undefined && mesh.uv.length !== vertexCount * 2) {
+      throw new TypeError(`addMesh: uv length ${mesh.uv.length} does not match vertex count ${vertexCount} (need 2 floats per vertex)`);
     }
     if (mesh.indices !== undefined) {
       if (mesh.indices.length % 3 !== 0) {
@@ -176,10 +181,24 @@ export class BakeScene {
       }
     }
 
+    // The material's texture coordinates, expanded like uv2.
+    let uv: Float32Array | undefined;
+    if (mesh.uv !== undefined) {
+      uv = new Float32Array(triangleCount * 6);
+      for (let t = 0; t < triangleCount; t++) {
+        for (let k = 0; k < 3; k++) {
+          const srcVertex = mesh.indices !== undefined ? mesh.indices[t * 3 + k] : t * 3 + k;
+          uv[t * 6 + k * 2 + 0] = mesh.uv[srcVertex * 2 + 0];
+          uv[t * 6 + k * 2 + 1] = mesh.uv[srcVertex * 2 + 1];
+        }
+      }
+    }
+
     const resolved: ResolvedMesh = {
       positions,
       normals,
       uv2,
+      uv,
       triangleCount,
       texelSize: mesh.texelSize ?? DEFAULT_TEXEL_SIZE,
       lightmapSizeHint: mesh.lightmapSizeHint,
