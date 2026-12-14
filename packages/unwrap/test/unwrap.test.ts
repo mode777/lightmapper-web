@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   GODOT_CHART_OPTIONS,
   godotPackOptions,
+  unwrapForLightmap,
   unwrapMesh,
   unwrapSoup,
 } from '../src/index.js';
@@ -120,5 +121,96 @@ describe('unwrapSoup', () => {
       expect(soup.uv2[i * 2 + 1]).toBeGreaterThanOrEqual(0);
       expect(soup.uv2[i * 2 + 1]).toBeLessThanOrEqual(1);
     }
+  });
+});
+
+describe('unwrapForLightmap — the importer\'s path (ImporterMesh::lightmap_unwrap_cached)', () => {
+  /** A unit quad in xy facing +z, plus one degenerate triangle (two corners coincide). */
+  const quadWithSliver = () => {
+    const q = quad();
+    const positions = new Float32Array([...q.positions, 2, 2, 0, 2, 2, 0, 2, 3, 0]);
+    const normals = new Float32Array([...q.normals, 0, 0, 1, 0, 0, 1, 0, 0, 1]);
+    const indices = new Uint32Array([0, 1, 2, 0, 2, 3, 4, 5, 6]);
+    return { positions, normals, indices };
+  };
+
+  it('with the identity basis it is the bare callback plus its rebuild (unwrapSoup)', async () => {
+    const q = quad();
+    const a = await unwrapForLightmap({ ...q, texelSize: 0.25 });
+    const b = await unwrapSoup(q.positions, q.normals, 0.25, q.indices);
+    expect(a.positions).toEqual(b.positions);
+    expect(a.normals).toEqual(b.normals);
+    expect(a.uv2).toEqual(b.uv2);
+    expect(a.sizeHint).toEqual(b.sizeHint);
+    expect(a.droppedTriangles).toBe(0);
+  });
+
+  it('keeps only the scale: a node scaled ×2 gets twice the texels, unscaled output positions', async () => {
+    // An 8×8 quad: big enough that padding and block alignment do not dominate.
+    const big = { positions: new Float32Array(quad().positions.map((v) => v * 8)), normals: quad().normals, indices: quad().indices };
+    const small = await unwrapForLightmap({ ...big, texelSize: 0.1 });
+    const scaled = await unwrapForLightmap({ ...big, texelSize: 0.1, basis: [2, 0, 0, 0, 2, 0, 0, 0, 2] });
+    // 80 texels a side unscaled, about 160 scaled (plus xatlas' own margin).
+    expect(small.sizeHint[0]).toBeGreaterThan(70);
+    expect(scaled.sizeHint[0]).toBeGreaterThan(small.sizeHint[0] * 1.8);
+    expect(scaled.sizeHint[1]).toBeGreaterThan(small.sizeHint[1] * 1.8);
+    // …but the soup carries the ORIGINAL vertices — the bake works in the mesh's own space.
+    expect(scaled.positions).toEqual(small.positions);
+    expect(scaled.triangleCount).toBe(2);
+  });
+
+  it('of a rotated basis only the column lengths matter', async () => {
+    const q = quad();
+    // Columns of length 3 and 2, rotated 90° about z (x ↔ y).
+    const rotated = await unwrapForLightmap({ ...q, texelSize: 0.25, basis: [0, 3, 0, 2, 0, 0, 0, 0, 1] });
+    const straight = await unwrapForLightmap({ ...q, texelSize: 0.25, basis: [3, 0, 0, 0, 2, 0, 0, 0, 1] });
+    expect(rotated.sizeHint).toEqual(straight.sizeHint);
+    expect(rotated.positions).toEqual(straight.positions);
+  });
+
+  it('drops degenerate triangles before xatlas, and rebuilds the rest from the original vertices', async () => {
+    const input = quadWithSliver();
+    const result = await unwrapForLightmap({ ...input, texelSize: 0.25 });
+    expect(result.droppedTriangles).toBe(1);
+    expect(result.triangleCount).toBe(2);
+    expect(result.positions.length).toBe(2 * 9);
+    // Normals are the originals, untouched (the importer re-adds `v.normal`).
+    expect(result.normals.slice(0, 9)).toEqual(new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]));
+    for (let i = 0; i < 6; i++) {
+      expect(result.uv2[i * 2]).toBeGreaterThanOrEqual(0);
+      expect(result.uv2[i * 2]).toBeLessThanOrEqual(1);
+    }
+  });
+
+  it('the filter is on squared edge length against FLT_EPSILON, after the scale', async () => {
+    // A sliver whose corners are 0.005–0.011 apart: kept at scale 1 (0.005² > ε)…
+    const q = quad();
+    const input = {
+      positions: new Float32Array([...q.positions, 2, 2, 0, 2.005, 2, 0, 2, 2.01, 0]),
+      normals: new Float32Array([...q.normals, 0, 0, 1, 0, 0, 1, 0, 0, 1]),
+      indices: new Uint32Array([0, 1, 2, 0, 2, 3, 4, 5, 6]),
+    };
+    expect((await unwrapForLightmap({ ...input, texelSize: 0.25 })).droppedTriangles).toBe(0);
+    // …and dropped once the node scales x and y by 0.01 (0.00005² < ε), while the unit quad survives (0.01² > ε).
+    const squashed = await unwrapForLightmap({ ...input, texelSize: 0.25, basis: [0.01, 0, 0, 0, 0.01, 0, 0, 0, 1] });
+    expect(squashed.droppedTriangles).toBe(1);
+    expect(squashed.triangleCount).toBe(2);
+  });
+
+  it('a mesh left with nothing fails with a reason instead of unwrapping garbage', async () => {
+    const input = quadWithSliver();
+    input.indices = new Uint32Array([4, 5, 6]); // the sliver alone: all of it degenerate
+    await expect(unwrapForLightmap({ ...input, texelSize: 0.25 })).rejects.toThrow(/every one of the mesh's 1 triangle\(s\) is degenerate/);
+    // The same mesh squashed flat in y: the quad collapses with it.
+    const q = quad();
+    await expect(unwrapForLightmap({ ...q, texelSize: 0.25, basis: [1, 0, 0, 0, 0, 0, 0, 0, 1] })).rejects.toThrow(/degenerate after its scale/);
+  });
+
+  it('fails the way the importer does on bad input', async () => {
+    const q = quad();
+    await expect(unwrapForLightmap({ ...q, texelSize: 0 })).rejects.toThrow(RangeError);
+    await expect(unwrapForLightmap({ ...q, texelSize: 0.25, normals: new Float32Array(3) })).rejects.toThrow(/normals length 3 does not match positions/);
+    await expect(unwrapForLightmap({ ...q, texelSize: 0.25, basis: [1, 2, 3] })).rejects.toThrow(/basis must be 9 numbers/);
+    await expect(unwrapForLightmap({ ...q, texelSize: 0.25, indices: new Uint32Array([0, 1, 9]) })).rejects.toThrow(/indexes vertex 9 of 4/);
   });
 });
