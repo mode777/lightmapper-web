@@ -22,7 +22,9 @@
  * lightmap chart:  albedo ×= baseColorTexture, alpha ×= its alpha,
  * metallic ×= metallicRoughnessTexture.b, emission ×= emissiveTexture —
  * the same products `MODE_RENDER_MATERIAL` writes to its albedo / ORM /
- * emission buffers. Pass the mesh's UV as `Uv2Mesh.uv`; without it a
+ * emission buffers — including its alpha scissor: under
+ * `ALPHA_SCISSOR_USED` the pass writes alpha 0 below the threshold and
+ * 1 above it, never anything in between (`alphaCutoff`). Pass the mesh's UV as `Uv2Mesh.uv`; without it a
  * texture is looked up in UV2 space, as before (textures authored in the
  * chart's own space).
  */
@@ -199,6 +201,10 @@ export function renderMaterialOnUv2(
         let ag = kg;
         let ab = kb;
         let a = m.opacity;
+        if (m.alphaCutoff !== undefined) {
+          // "if (alpha < alpha_scissor_threshold) alpha = 0.0; else alpha = 1.0" (MODE_RENDER_MATERIAL).
+          a = m.opacity < m.alphaCutoff ? 0 : 1;
+        }
         if (texData !== undefined) {
           const [tu, tv] = textureCoordinate(mesh, t, u0, v0, u1, v1, u2, v2, b0, b1, b2);
           const ti = nearestTexel(tex!, tu, tv);
@@ -206,6 +212,9 @@ export function renderMaterialOnUv2(
           ag = (texData[ti + 1]! / 255) * kg;
           ab = (texData[ti + 2]! / 255) * kb;
           a = (texData[ti + 3]! / 255) * m.opacity;
+          if (m.alphaCutoff !== undefined) {
+            a = a < m.alphaCutoff ? 0 : 1;
+          }
         }
         const rgba = toRgba8(ar, ag, ab, a);
         albedo[idx] = rgba[0];

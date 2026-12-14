@@ -202,3 +202,27 @@ describe('renderMaterialOnUv2 — material textures through the mesh UV (M6)', (
     expect(images.albedo.data[(6 * 8 + 4) * 4 + 3]).toBe(128);
   });
 });
+
+describe('renderMaterialOnUv2 — alpha scissor (glTF alphaMode MASK)', () => {
+  it('writes alpha 0 below the cutoff and 1 above it, nothing in between', () => {
+    // A texture whose alpha rises along u: 0, 64, 128, 192, 255 …
+    const w = 8;
+    const tex = { width: w, height: 1, data: new Uint8Array(w * 4) };
+    for (let x = 0; x < w; x++) tex.data.set([255, 255, 255, Math.round((x / (w - 1)) * 255)], x * 4);
+    const images = renderMaterialOnUv2(fullQuad(), { baseColorTexture: tex, alphaCutoff: 0.5 }, { width: 8, height: 8 });
+    const alphas = Array.from({ length: 8 }, (_, x) => images.albedo.data[(4 * 8 + x) * 4 + 3]!);
+    expect(alphas).toEqual([0, 0, 0, 0, 255, 255, 255, 255]);
+    // Without a cutoff the alpha is kept as it is.
+    const plain = renderMaterialOnUv2(fullQuad(), { baseColorTexture: tex }, { width: 8, height: 8 });
+    expect(Array.from({ length: 8 }, (_, x) => plain.albedo.data[(4 * 8 + x) * 4 + 3]!)).toEqual([0, 36, 73, 109, 146, 182, 219, 255]);
+  });
+
+  it('the cutoff applies to opacity × texture alpha', () => {
+    const tex = splitTexture([255, 255, 255, 200], [255, 255, 255, 200], 1, 1);
+    // 0.5 × 200/255 = 0.39 < 0.5: cut. 0.75 × 200/255 = 0.59: kept.
+    const cut = renderMaterialOnUv2(fullQuad(), { opacity: 0.5, baseColorTexture: tex, alphaCutoff: 0.5 }, { width: 4, height: 4 });
+    expect(cut.albedo.data[3]).toBe(0);
+    const kept = renderMaterialOnUv2(fullQuad(), { opacity: 0.75, baseColorTexture: tex, alphaCutoff: 0.5 }, { width: 4, height: 4 });
+    expect(kept.albedo.data[3]).toBe(255);
+  });
+});

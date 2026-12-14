@@ -69,6 +69,14 @@ export interface GltfLikeMaterial {
   roughness?: number;
   /** 0–1 opacity; < 1 marks the surface transparent to light rays. Default 1. */
   opacity?: number;
+  /**
+   * Alpha scissor (glTF `alphaMode: MASK` with its `alphaCutoff`): a texel
+   * whose opacity × base color alpha is below it is cut out (albedo alpha
+   * 0), every other texel is fully opaque (alpha 1) — what Godot's bake
+   * pass writes for `TRANSPARENCY_ALPHA_SCISSOR`. Undefined: the alpha is
+   * kept as it is.
+   */
+  alphaCutoff?: number;
   /** Linear emission color; multiplied by `emissionEnergy`. Default black. */
   emission?: ColorRgb;
   /** Emission multiplier. Default 1. */
