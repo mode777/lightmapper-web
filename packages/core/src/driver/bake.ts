@@ -28,6 +28,7 @@
  *   bakeLightmap      runs the whole graph and returns the finished lightmap
  *                     (denoised, dilated, seams blended), the shadowmasks
  *                     and the probes (M5).
+ * `Lightmapper` (driver/lightmapper.ts) is the class fronting the last one.
  *
  * Progress fractions copy Godot's `p_step_function` calls (0.1 atlas,
  * 0.2 blit, 0.3+0.1·i plotting, 0.47 shaders, 0.49 unocclude, 0.5 direct
@@ -36,6 +37,12 @@
  * 0.7+0.1·i/n per chunk; 0.8 denoising with 0.8+0.1·s/n per slice;
  * 0.9 "Retrieving textures") — they define the UX.
  * Returning `false` from `onProgress` aborts (BAKE_ERROR_USER_ABORTED).
+ *
+ * Capability gates (M6, driver/capabilities.ts): two typed failures are
+ * decided before any GPU allocation — `deviceLimitsTooLow` (a limit the
+ * driver relies on is below its required number) and
+ * `sceneExceedsDeviceLimits` (this scene's atlas layers or buffer sizes do
+ * not fit the device). Both carry a `message` that names the limit.
  *
  * Resource contract (ARCHITECTURE §6): every GPU resource of a bake is
  * tracked in one registry. A failed or cancelled bake frees all of it — also
@@ -58,6 +65,7 @@ import {
   type GpuLight,
 } from '../layout/structs.js';
 import { requestBakeDevice, raceDeviceLost } from './device.js';
+import { bakeNeeds, checkBakeNeeds, checkDeviceRequirements, describeLimitProblems } from './capabilities.js';
 import { GpuResourceRegistry } from './registry.js';
 import { createGpuBake } from './gpu-bake.js';
 import { runGBufferStage } from './stages/gbuffer.js';
@@ -79,6 +87,7 @@ import {
 } from './stages/indirect-light.js';
 import {
   DEFAULT_RAYS_PER_PROBE_PASS,
+  PROBE_BUFFER_STRIDE,
   QUALITY_PROBE_RAY_COUNT,
   lightProbesProgress,
   runLightProbesStage,
@@ -218,9 +227,23 @@ export type BakeGBufferError =
   | 'textureExceedsMaxSize'
   | 'atlasTooSmall'
   | 'deviceLost'
-  | 'aborted';
+  | 'aborted'
+  /** M6 capability gates: the device is below a limit the driver relies on (`message` says which). */
+  | 'deviceLimitsTooLow'
+  /** M6 capability gates: this scene needs more than the device allows — atlas layers or buffer bytes (`message` says which). */
+  | 'sceneExceedsDeviceLimits';
 
 export type BakeError = BakeGBufferError;
+
+/**
+ * A typed failure. `message` explains the errors whose cause is specific
+ * (the capability gates name the limit); the others are self-descriptive.
+ */
+export interface BakeFailure {
+  ok: false;
+  error: BakeError;
+  message?: string;
+}
 
 /** One mesh's atlas rect in atlas-UV terms (DESIGN §6). */
 export interface MeshRect {
@@ -246,7 +269,7 @@ export type BakeGBufferResult =
       /** Destroy GPU resources held by this bake (readbacks stay valid). */
       destroy: () => void;
     }
-  | { ok: false; error: BakeGBufferError };
+  | BakeFailure;
 
 export type BakeDirectLightResult =
   | {
@@ -273,7 +296,7 @@ export type BakeDirectLightResult =
       /** Destroy GPU resources held by this bake (readbacks stay valid). */
       destroy: () => void;
     }
-  | { ok: false; error: BakeError };
+  | BakeFailure;
 
 export type BakeIndirectLightResult =
   | {
@@ -311,7 +334,7 @@ export type BakeIndirectLightResult =
       /** Destroy GPU resources held by this bake (readbacks stay valid). */
       destroy: () => void;
     }
-  | { ok: false; error: BakeError };
+  | BakeFailure;
 
 export type BakeLightmapResult =
   | {
@@ -364,7 +387,7 @@ export type BakeLightmapResult =
       /** Destroy GPU resources held by this bake (readbacks stay valid). */
       destroy: () => void;
     }
-  | { ok: false; error: BakeError };
+  | BakeFailure;
 
 /** Render one mesh's albedo/emission-on-UV2 images (bake_render_uv2 replacement). */
 type MaterialRenderer = (
@@ -502,7 +525,7 @@ export async function bakeIndirectLight(
  * one it was derived from, the shadowmasks and the probes.
  *
  * With the stage graph complete this is the `bake()` of DESIGN §1; the
- * `Lightmapper` class that sketch wraps it in is M6's package polish
+ * `Lightmapper` class that sketch wraps it in fronts it since M6
  * (ADR-0020). `rawLightmap` is the port's own addition — the demo shows
  * the two side by side, and the analytic self-check reads it as the
  * finishing passes' input.
@@ -698,6 +721,15 @@ async function runBake(
   const device = deviceRequest.device;
   ctx.ownedDevice = deviceRequest.owned ? device : null;
 
+  // Capability gate 1 (M6): before any GPU allocation, is this device up to
+  // what every kernel needs? A conformant device always is; one created
+  // with lowered `requiredLimits` may not be, and WebGPU would only report
+  // that as validation errors on the pipelines (silent no-ops, §5.10).
+  const deviceProblems = checkDeviceRequirements(device.limits);
+  if (deviceProblems.length > 0) {
+    return { ok: false, error: 'deviceLimitsTooLow', message: describeLimitProblems(deviceProblems) };
+  }
+
   step(0.1, 'Determining optimal atlas size');
   const layout = blitMeshesIntoAtlas(
     images.map((img) => ({ width: img.albedo.width, height: img.albedo.height })),
@@ -804,6 +836,28 @@ async function runBake(
 
   step(0.47, 'Preparing shaders');
   step(0.49, 'Un-occluding geometry');
+
+  // Capability gate 2 (M6): this scene's atlas layers and buffer sizes
+  // against the device's limits — same reasoning as gate 1, one level up.
+  // SH lightmaps quadruple the atlas arrays from the indirect entry point on.
+  const shLayers =
+    (depth === 'indirect' || depth === 'finish') && resolveIndirectOptions(options).bakeDirectionalSH ? 4 : 1;
+  const sceneProblems = checkBakeNeeds(
+    device.limits,
+    bakeNeeds(layout.atlasSize, layout.atlasSlices * shLayers, {
+      vertices: accel.vertices.byteLength,
+      triangles: accel.triangles.byteLength,
+      triangleIndices: accel.triangleIndices.byteLength,
+      lights: lightsBytes.byteLength,
+      seams: accel.seams.byteLength,
+      probes: probesBytes.byteLength,
+      clusterData: clusterData.buffer.byteLength,
+      probeSh: (probesBytes.byteLength / 16) * PROBE_BUFFER_STRIDE,
+    }),
+  );
+  if (sceneProblems.length > 0) {
+    return { ok: false, error: 'sceneExceedsDeviceLimits', message: describeLimitProblems(sceneProblems) };
+  }
 
   const registry = new GpuResourceRegistry(device);
   try {

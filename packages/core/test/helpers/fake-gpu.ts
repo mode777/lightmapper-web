@@ -7,6 +7,34 @@ import { GpuResourceRegistry } from '../../src/driver/registry.js';
  * Test doubles shared by the driver tests (node, no WebGPU globals).
  */
 
+/**
+ * WebGPU's core default limits — what a conformant device guarantees, and
+ * therefore what the driver's capability gates (`driver/capabilities.ts`)
+ * require as a minimum. Every fake device carries them (a test lowers one
+ * to exercise a gate).
+ */
+export function coreLimits(overrides: Partial<Record<string, number>> = {}): Record<string, number> {
+  return {
+    maxBindGroups: 4,
+    maxTextureDimension1D: 8192,
+    maxTextureDimension2D: 8192,
+    maxTextureDimension3D: 2048,
+    maxTextureArrayLayers: 256,
+    maxColorAttachmentBytesPerSample: 32,
+    maxStorageBuffersPerShaderStage: 8,
+    maxStorageTexturesPerShaderStage: 8,
+    maxSampledTexturesPerShaderStage: 16,
+    maxSamplersPerShaderStage: 16,
+    maxUniformBuffersPerShaderStage: 12,
+    maxComputeWorkgroupSizeX: 256,
+    maxComputeWorkgroupSizeY: 256,
+    maxComputeInvocationsPerWorkgroup: 256,
+    maxStorageBufferBindingSize: 128 * 1024 * 1024,
+    maxBufferSize: 256 * 1024 * 1024,
+    ...overrides,
+  };
+}
+
 export interface FakeGpuObject {
   destroyed: number;
 }
@@ -31,7 +59,7 @@ export function fakeDevice(): {
   const device = {
     createBuffer: () => fakeObject(buffers),
     createTexture: () => fakeObject(textures),
-    limits: { maxTextureDimension2D: 8192 },
+    limits: coreLimits(),
     lost: new Promise<never>(() => undefined),
     queue: {
       writeBuffer: (_buffer: unknown, offset: number, data: unknown, _dataOffset?: number, size?: number) => {
@@ -334,7 +362,7 @@ export function recordingDevice(): FakeGpuRecorder {
         if (lost) throw new Error('device lost');
       },
     },
-    limits: { maxTextureDimension2D: 8192 },
+    limits: coreLimits(),
     lost: lostPromise,
     destroy: () => {
       destroyCount.count++;
@@ -382,26 +410,65 @@ export function quadScene(extra: { lightmapSizeHint?: [number, number] } = {}): 
   return scene;
 }
 
+export interface OwnedDeviceOptions {
+  /** The fake adapter's maximum limits (a test may raise the buffer sizes). */
+  adapterLimits?: Record<string, number>;
+  /** The fake device's limits (a test may lower one to exercise a gate). */
+  deviceLimits?: Record<string, number>;
+}
+
+export interface OwnedDeviceOptions {
+  /** The fake adapter's maximum limits (a test may raise the buffer sizes). */
+  adapterLimits?: Record<string, number>;
+  /** The fake device's limits (a test may lower one to exercise a gate). */
+  deviceLimits?: Record<string, number>;
+}
+
+/** What a test can watch of a device the bake created. */
+export interface OwnedDevice {
+  /** How often the bake destroyed the device (a test may reset it). */
+  destroyed: number;
+  /** The device itself (a full recording fake — see `recordingDevice`). */
+  readonly device: GPUDevice;
+  /** The device the bake runs on, once requested. */
+  readonly recorder: FakeGpuRecorder;
+  /** Every `requestDevice` descriptor, in order. */
+  readonly requested: GPUDeviceDescriptor[];
+}
+
 /**
- * Make `navigator.gpu` hand out a fake adapter/device so a bake "creates" a
- * device it owns; `run` can then watch when the bake destroys it. Only does
+ * Make `navigator.gpu` hand out a fake adapter whose `requestDevice` returns
+ * a recording device, so a bake "creates" a device it owns; `run` can then
+ * watch when the bake destroys it and what it asked for. Only does
  * something where node exposes a `navigator` without WebGPU (node ≥ 21).
  */
-export function withOwnedDevice(run: (owned: { destroyed: number }) => Promise<void>): Promise<void> {
+export function withOwnedDevice(run: (owned: OwnedDevice) => Promise<void>, options: OwnedDeviceOptions = {}): Promise<void> {
   const nav = globalThis.navigator as unknown as { gpu?: unknown };
   if (nav === undefined || navigator.gpu !== undefined) {
     return Promise.resolve(); // nothing to stub
   }
-  const owned = { destroyed: 0 };
-  const device = {
-    destroy: () => void owned.destroyed++,
-    limits: { maxTextureDimension2D: 8192 },
-    lost: new Promise<never>(() => undefined),
+  const recorder = recordingDevice();
+  Object.assign(recorder.device.limits, options.deviceLimits);
+  const requested: GPUDeviceDescriptor[] = [];
+  const owned: OwnedDevice = { destroyed: 0, device: recorder.device, recorder, requested };
+  // Count the destroys on `owned` (a test may reset the counter).
+  const innerDestroy = recorder.device.destroy.bind(recorder.device);
+  (recorder.device as unknown as { destroy: () => void }).destroy = () => {
+    owned.destroyed++;
+    innerDestroy();
   };
   Object.defineProperty(navigator, 'gpu', {
     configurable: true,
     value: {
-      requestAdapter: async () => ({ requestDevice: async () => device, info: {}, features: new Set() }),
+      requestAdapter: async () => ({
+        requestDevice: async (descriptor?: GPUDeviceDescriptor) => {
+          requested.push(descriptor ?? {});
+          return recorder.device;
+        },
+        info: {},
+        features: new Set(),
+        limits: coreLimits(options.adapterLimits),
+      }),
     },
   });
   return run(owned).finally(() => {
