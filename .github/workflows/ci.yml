@@ -35,6 +35,19 @@ jobs:
         run: |
           python3 -m py_compile tools/verify-demo-remote.py
           python3 tools/selfcheck/test_verdict.py
+          node --check tools/selfcheck/m3-direct-light.js
+          node --check tools/selfcheck/m4-indirect-light.js
+          node --check tools/selfcheck/m5-finishing-passes.js
+          node --check tools/selfcheck/m6-demo.js
+
+      # The published packages: tsup bundles (ESM + d.ts), then a check that
+      # the dist entries import and keep their worker URLs and WGSL strings
+      # (M6, ADR-0012's follow-through).
+      - name: Build packages
+        run: npm run build:packages
+
+      - name: Check package builds
+        run: npm run check:packages
 
       - name: Build demo
         run: npm run build:demo

@@ -14,10 +14,13 @@
     "test": "vitest run",
     "build:demo": "npm run build -w demos/cornell",
     "check:shaders": "cargo run --quiet --manifest-path tools/wgsl-check/Cargo.toml",
-    "verify": "npm run typecheck && npm run test && npm run build:demo"
+    "verify": "npm run typecheck && npm run test && npm run build:demo",
+    "build:packages": "npm run build -w @lightmapper/shaders && npm run build -w @lightmapper/gbuffer && npm run build -w @lightmapper/unwrap && npm run build -w @lightmapper/core && npm run build -w @lightmapper/io",
+    "check:packages": "node tools/check-packages.mjs"
   },
   "devDependencies": {
     "@webgpu/types": "^0.1.44",
+    "tsup": "^9.0.0",
     "typescript": "^5.5.0",
     "vite": "^6.0.0",
     "vitest": "^2.0.0"

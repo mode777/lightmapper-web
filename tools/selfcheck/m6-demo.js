@@ -153,18 +153,16 @@
   /** The timings must cover the whole pipeline, in order, adding up to the total. */
   function timingsVerdict(timings, totalSeconds) {
     const fail = [];
-    if (!Array.isArray(timings) || timings.length < 5) {
-      fail.push(`only ${timings ? timings.length : 0} stage rows`);
-      return { ok: false, fail };
-    }
-    const names = timings.map((t) => t.stage);
+    const rows = Array.isArray(timings) ? timings : [];
+    if (rows.length < 5) fail.push(`only ${rows.length} stage rows`);
+    const names = rows.map((t) => t.stage);
     const wanted = ['Plot direct lighting', 'Integrate indirect lighting', 'Baking light probes'];
     for (const name of wanted) {
       if (!names.includes(name)) fail.push(`no "${name}" stage`);
     }
     if (!names.some((n) => /Denois/.test(n))) fail.push('no denoising stage (the demo bakes with the denoiser on)');
     if (!(totalSeconds > 0)) fail.push('the total bake time is not positive');
-    const sum = timings.reduce((a, t) => a + t.seconds, 0);
+    const sum = rows.reduce((a, t) => a + t.seconds, 0);
     if (sum > totalSeconds * 1.05 + 1) fail.push(`the stage times add up to ${sum.toFixed(1)} s, more than the total ${totalSeconds.toFixed(1)} s`);
     return { ok: fail.length === 0, fail, stages: names };
   }
@@ -242,7 +240,7 @@
     }
 
     // Freeze the sphere so the expected position and the frames agree.
-    const animate = document.getElementById('m6-animate');
+    const animate = typeof document !== 'undefined' ? document.getElementById('m6-animate') : null;
     if (animate) animate.checked = false;
     const width = 480;
     const height = 270;

@@ -131,6 +131,7 @@ export class M6Controller {
   private viewerScene: ViewerScene | null = null;
   private canvas: HTMLCanvasElement | null = null;
   private context: GPUCanvasContext | null = null;
+  private depthTexture: GPUTexture | null = null;
   private depthView: GPUTextureView | null = null;
   private camera: OrbitCamera = { ...DEFAULT_ORBIT };
   private frame = 0;
@@ -142,6 +143,10 @@ export class M6Controller {
     this.device = device;
     this.canvas = document.getElementById('m6-canvas') as HTMLCanvasElement | null;
     this.context = this.canvas?.getContext('webgpu') ?? null;
+    if (this.canvas === null || this.context === null) {
+      setText('m6-status', '<span class="status-err">The viewer needs a WebGPU canvas this page could not create.</span>');
+      return;
+    }
     document.getElementById('run-m6')?.removeAttribute('disabled');
     setText('m6-status', 'Ready — click Bake.');
     this.wire();
@@ -202,7 +207,9 @@ export class M6Controller {
       lightmapUv: kind === 'gltf-uv2' ? 'never' : 'auto',
       generateProbes: 'subdiv_8',
       unwrapForLightmap: (input) => this.workerUnwrap().unwrapForLightmap(input),
-      texelSize: 0.2,
+      // 50 texels per unit: the same density as the fixture's explicit
+      // 256² charts on its 4–5 unit walls.
+      texelSize: 0.02,
     });
     copyLights(fixture, imported.scene);
     imported.scene.generateProbes('subdiv_8');
@@ -451,13 +458,14 @@ export class M6Controller {
     this.context.configure({ device: this.device, format, alphaMode: 'opaque' });
     this.viewer = Viewer.create(this.device, format, scene);
     // The depth buffer follows the canvas' drawing buffer.
-    const depth = this.device.createTexture({
+    this.depthTexture?.destroy();
+    this.depthTexture = this.device.createTexture({
       label: 'm6-viewer-depth',
       size: { width: this.canvas.width, height: this.canvas.height },
       format: 'depth32float',
       usage: GPUTextureUsage.RENDER_ATTACHMENT,
     });
-    this.depthView = depth.createView();
+    this.depthView = this.depthTexture.createView();
     this.animateFrom = performance.now();
   }
 
@@ -465,6 +473,8 @@ export class M6Controller {
     this.viewer?.destroy();
     this.viewer = null;
     this.viewerScene = null;
+    this.depthTexture?.destroy();
+    this.depthTexture = null;
     this.depthView = null;
   }
 
@@ -477,13 +487,15 @@ export class M6Controller {
     tick();
   }
 
-  /** The dynamic sphere's place on its way around the room (a circle above the floor). */
+  /**
+   * The dynamic sphere's place: a circle above the floor, clear of both
+   * boxes, starting (and resting, with the animation off) at (0, 0.55, 0.65)
+   * — the point the analytic self-check projects it to.
+   */
   private spherePosition(now = performance.now()): [number, number, number] {
-    if (!this.checked('m6-animate')) {
-      return [0.0, 0.55, 0.65];
-    }
-    const t = (now - this.animateFrom) / 1000;
-    return [0.9 * Math.sin(t * 0.45), 0.5, 0.55 + 0.75 * Math.cos(t * 0.45)];
+    const t = this.checked('m6-animate') ? (now - this.animateFrom) / 1000 : 0;
+    const angle = t * 0.45;
+    return [0.45 * Math.sin(angle), 0.55, 0.2 + 0.45 * Math.cos(angle)];
   }
 
   private draw(): void {
