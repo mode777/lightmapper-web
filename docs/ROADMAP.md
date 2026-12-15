@@ -361,15 +361,23 @@ Everything here is unit-testable without a GPU.
   acceleration buffers (130,108 plotted indices; all seven buffer hashes
   equal), and the unwrapped variant runs xatlas in the page's worker (68 ms,
   512×512 × 2 slices, UV2 in 0–1). The 480×270 frame is
-  `docs/images/m6-view.png` (`--view`).
+  `docs/images/m6-view.png` (`--view`). The same check passes against the
+  deployed Pages site (`--stage m6 --url
+  https://mode777.github.io/lightmapper-web/`, 2026-12-15) with the same
+  numbers — the bake stages, the viewer metrics and the round-trip hashes —
+  so the deployed build's module wiring, worker and xatlas wasm asset are
+  what was checked; CI and the Pages deploy of the push are green.
 - **Exit criteria (the working demo):** open the Pages URL on a desktop
   browser → load/see the scene → click Bake → watch progress → see the scene
   lit by its own baked lightmap + probes. **Met** by the deployed page: the
   bake card is the first thing after the capability probe, bakes the Cornell
   box (or a glTF of it, or your own file) and shows the result in the viewer,
   with the older cards kept below as stage diagnostics; the analytic check
-  passes on the build and humans verify the page on the Pages deployment
-  after merge (the deploy is automatic from `main`).
+  passes on the deployed build (2026-12-15). A human's look at the deployed
+  page — the bake card, its progress and timings, the viewer — is the
+  remaining confirmation of the verification model's visual step; the
+  visual-parity check against a native Godot bake stays open with the
+  earlier milestones (needs a GPU machine).
 ## Post-M6 candidates (not scheduled)
 
 - Area lights (master/4.6-only; `lm_area_lights_inc.glsl` + `Light` fields)
