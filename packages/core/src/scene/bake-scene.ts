@@ -322,7 +322,7 @@ export class BakeScene {
  * so normals computed the other way round would light the back of every
  * normals-less mesh. Degenerate triangles yield the zero vector.
  */
-function flatFaceNormal(
+export function flatFaceNormal(
   x0: number, y0: number, z0: number,
   x1: number, y1: number, z1: number,
   x2: number, y2: number, z2: number,
