@@ -1,6 +1,6 @@
 # Tech stack
 
-*Last updated: 2026-11-21 (M0).*
+*Last updated: 2026-12-15 (M6).*
 
 ## Chosen stack
 
@@ -16,6 +16,9 @@
 | Shader validation (no GPU) | **naga** via `tools/wgsl-check` (Rust, CI-only locally optional) | M0 |
 | UV unwrapping | **watlas** (xatlas compiled to wasm, near-native API, MIT) | M1 |
 | Demo hosting / visual verification | **GitHub Pages** via Actions | M0 |
+| Package builds (publish) | **tsup** (ESM + d.ts, one bundle per entry, workers beside the entry) | M6 |
+| glTF input | hand-written glTF 2.0 reader in `@lightmapper/io` (no runtime dependency) | M6 |
+| Demo viewer | a small WebGPU consumer in `demos/cornell/src/viewer` (not a package, ADR-0024) | M6 |
 | CI | GitHub Actions (`ci.yml`, `deploy-demo.yml`) | M0 |
 
 ## Rationale (and alternatives rejected)
@@ -75,7 +78,15 @@ bit-exact tracking of upstream becomes the dominant need.
 
 - Node ≥ 20 (CI on 22). Browsers: WebGPU-capable (Chrome/Edge 113+, Safari
   18+, Firefox 141+ for Windows/macOS; Linux Firefox behind flag/rollout).
-  The demo surfaces a capability probe and graceful failure message.
+  The demo surfaces a capability probe and graceful failure message, and the
+  bake's capability gates (ADR-0021) turn a device below a limit into a
+  sentence that names it instead of an empty lightmap.
+- Packages are **ESM-only**: one bundle per entry, `.d.ts`, workers emitted
+  beside `dist/index.js`; the exports map's `development` condition keeps
+  the monorepo on TypeScript sources, everything else resolves `dist`
+  (ADR-0023). A consumer's bundler must understand
+  `new Worker(new URL('./worker.js', import.meta.url))` (Vite, webpack 5 and
+  Rollup do; aggressive pre-bundlers may need `optimizeDeps.exclude`).
 - npm dependency ranges are kept loose within a major (`^`); `package-lock.json`
   is committed and CI uses `npm ci`.
 - The Rust dependency (naga) is CI-only and does not affect npm consumers.

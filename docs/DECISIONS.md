@@ -416,3 +416,126 @@ new ADR that references the old one — never edit history.
   applies to all of them: with the denoiser off, the un-occlusion runs with
   reach 1, as Godot passes it (`push_constant.denoiser_range =
   use_denoiser ? range : 1.0`); the atlas padding still reserves the range.
+
+## ADR-0021: `Lightmapper` owns a device; capability gates fail typed, naming the limit
+
+- **Status:** Accepted (2026-12-15)
+- **Context:** DESIGN §1's sketch is `new Lightmapper({ device?, … }).bake(scene,
+  options)`. ADR-0020 left the class and the naming with M6. Separately, the
+  driver relies on WebGPU's *core default* limits (eight storage buffers in
+  the probe pass — ADR-0005 — three storage textures, 32 B of colour
+  attachments, the 128³ grid texture, …), and `LightmapperRD` checks nothing:
+  `Lightmapper::create()` instantiates it whenever the module is built, and a
+  device below a limit only produces validation errors — which never throw
+  (playbook §5.10) — leaving empty lightmaps behind a "successful" bake.
+- **Decision:** `Lightmapper` wraps `bakeLightmap`: a private device on first
+  use, reused across bakes, never destroyed for a caller-supplied one; a
+  bake's `destroy()` frees that bake only; a device lost in a bake is dropped
+  and the next bake gets a new one; use after `destroy()` throws. The result
+  carries the sketch's names (`lightmaps`, `meshRects`, `probes`,
+  `shadowmasks`, `warnings`) and nothing of the diagnostics. Two typed
+  failures are decided before any GPU allocation, each with a `message` that
+  names the limit: `deviceLimitsTooLow` (a limit the driver needs is below
+  its required number — `driver/capabilities.ts`) and
+  `sceneExceedsDeviceLimits` (this bake's atlas layers, storage buffer or
+  staging buffer does not fit). `maxStorageBufferBindingSize` can be asked
+  for when the private device is created, clamped to the adapter, with
+  `maxBufferSize` raised in step.
+- **Consequences:** A caller-owned device with lowered limits fails with a
+  sentence instead of an empty bake; a conformant device never meets gate 1
+  (every requirement is a core default). The gates are pure functions over a
+  limits object, unit-tested without a GPU. Buffer sizes are computed from
+  the acceleration structure and atlas before `createGpuBake`, so gate 2 also
+  runs before the first GPU resource exists.
+
+## ADR-0022: glTF input follows the importer, and generates lightmap UVs at load
+
+- **Status:** Accepted (2026-12-15)
+- **Context:** M6 adds `@lightmapper/io` (glTF 2.0 in) and a demo that loads a
+  glTF scene. Godot's glTF importer is not one step: `GLTFDocument::_parse_meshes`
+  swaps each triangle's last two indices ("convert ccw to cw for front face"),
+  maps `TEXCOORD_0`/`TEXCOORD_1` onto the mesh's UV/UV2 (through the
+  material's texture coordinates), and `ResourceImporterScene` calls
+  `ImporterMesh::lightmap_unwrap_cached` for meshes without UV2 — which keeps
+  only the node's *scale* for the chart density, drops degenerate triangles,
+  rebuilds the soup from the original vertices, and sets the mesh's lightmap
+  size hint to the unwrap atlas. Materials reach the bake as
+  `bake_render_uv2` images: `albedo × (1 − metallic)`, the alpha scissor's
+  0/1, `emission × energy`; lights become `Light3D`s (the glTF importer
+  leaves their bake mode at Light3D's default, *dynamic*).
+- **Decision:** The adapter reproduces those conventions. Winding is swapped;
+  `TEXCOORD_1` is the lightmap UV when present, otherwise `unwrapForLightmap`
+  (the port of `lightmap_unwrap_cached`) generates it with the node's world
+  scale, unwrapped *per primitive* (Godot unwraps a whole ImporterMesh and
+  gives every surface the same hint — PORT note: per primitive, each gets a
+  tightly sized hint); positions/normals are transformed to world space as
+  `LightmapGI::_bake` does (inverse transpose, normalized), identity
+  transforms are skipped so an export/import round trip stays bit-exact;
+  missing `NORMAL` gets glTF's flat normals; materials become the gbuffer's
+  products, with sRGB decoding for base colour and emissive textures and
+  `KHR_materials_emissive_strength`; `KHR_lights_punctual` lights follow
+  `GLTFLight::to_node` (range clamped to 0…4096, attenuation 2, the
+  inner/outer cone → `spot_attenuation` line of best fit, −Z of the node as
+  the direction, shadow blur 1.0), with `staticLights: true` for bakes that
+  want them in the lightmap. `mesh.extras.lightmap_size_hint` is honoured
+  (a PORT addition: Godot ignores extras) so a scene exported from this
+  repo keeps its per-mesh sizes through a round trip. Skins (bind pose),
+  morph targets (base shape), compressed textures, non-triangle primitives
+  and unsupported light types are documented limitations, warned where they
+  change a result. The demo's exporter (`demos/cornell/src/gltf-export.ts`)
+  is demo-only code, not part of the package.
+- **Consequences:** The same Cornell box as glTF bakes byte-identically to the
+  procedural one (`demos/cornell/test/m6-gltf-roundtrip.test.ts` compares the
+  acceleration buffers), and the page's `--stage m6` check repeats that on
+  the deployed build. A *differently authored* glTF bakes as Godot would
+  import it, not as a creative tool would preview it.
+
+## ADR-0023: ESM package builds with tsup, source-first outside publish
+
+- **Status:** Accepted (2026-12-15)
+- **Context:** ADR-0012 deferred `tsup` builds and an `exports` map until
+  external consumers wanted them (M6). The packages import WGSL with
+  `?raw` (Vite/esbuild convention), construct workers with
+  `new Worker(new URL('./worker.js', import.meta.url))`, and a published
+  package must not point a consumer at TypeScript sources or an unbuilt
+  worker file.
+- **Decision:** Each package ships one ESM bundle per entry (`dist/index.js`,
+  plus `dist/worker.js` where the package has a worker — the URL then
+  resolves beside the bundle) with `.d.ts` files, built by a shared
+  `tsup.shared.ts` that inlines `?raw` imports and leaves npm dependencies
+  external (core bundles `@lightmapper/shaders` so its kernels travel with
+  it; `@lightmapper/gbuffer` stays external — it is core's own dependency
+  and is loaded lazily). The `exports` map puts a `development` condition on
+  the TypeScript sources (Vite, vitest and the monorepo's `tsc` keep
+  resolving source) and everything else on `dist`; `files` ships both.
+  `npm run build:packages` + `tools/check-packages.mjs` (CI) import the
+  built entries and check the surface, the worker URLs and the bundled WGSL.
+- **Consequences:** Zero build step for contributors and tests, publishable
+  artifacts for consumers. No CJS build (browser-first, ESM-only); a
+  consumer's bundler must handle the `new URL('./worker.js', import.meta.url)`
+  pattern (Vite, webpack 5 and Rollup do; `optimizeDeps.exclude` may be
+  needed for aggressive pre-bundlers).
+
+## ADR-0024: The demo's viewer consumes a bake; it is not a renderer
+
+- **Status:** Accepted (2026-12-15)
+- **Context:** M6's exit criterion is "see the scene lit by its own baked
+  lightmap + probes". ARCHITECTURE §1 rules out *being* a renderer; a demo
+  still needs pixels. The verification model forbids extensive browser tests,
+  and a WebGPU canvas photographs white on the verification box (playbook §7).
+- **Decision:** `demos/cornell/src/viewer/` is a small consumer of the
+  public outputs (DESIGN §6): one WGSL module with two pipelines, static
+  meshes sampling their finished lightmap per fragment over their atlas
+  rects, a dynamic sphere lit per vertex from the blended SH of the nearest
+  baked probes (inverse-square weights — a documented approximation of the
+  renderer's tetrahedral interpolation), probe markers, orbit camera,
+  exposure, and a `1 − e^(−x·exposure)` tone map. It lives in the demo, not
+  a package; it is not exported, not a general renderer, and the three.js
+  adapter stays a post-M6 candidate. The analytic check renders the viewer's
+  frames **offscreen** (rgba8unorm + `copyTextureToBuffer`) and accepts or
+  rejects them on their content (wall tints, ceiling brightness, the dynamic
+  sphere's pixels near its projection), never by photographing the canvas.
+- **Consequences:** The demo proves the outputs are consumable, and the
+  self-check can fail a broken viewer for a real reason; anyone wanting a
+  scene renderer should use three.js/Babylon with the atlas, which is what
+  `packages/adapters` is for (post-M6).

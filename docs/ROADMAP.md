@@ -18,7 +18,9 @@ Each milestone ends with something a human can see or a test can prove.*
   and probes, the fixture's colour bleeding and 23 micro-scenes;
   `--stage m5`: the finishing passes against a model of each kernel —
   denoise, dilate, seam blend, shadowmask — and the fixture's coverage
-  after the dilate). Not a CI gate,
+  after the dilate; `--stage m6`: the whole demo — the card's bake and
+  timings, the viewer's pixels (walls, ceiling, the probe-lit sphere) and
+  the glTF round trip, byte-identical through the deployed build). Not a CI gate,
   but run it before asking for visual verification — WebGPU validation
   errors never throw, so a broken stage otherwise looks like an empty bake.
 - **Golden (on-demand):** byte/image comparison against native Godot dumps on
@@ -310,26 +312,51 @@ Everything here is unit-testable without a GPU.
       mean deviation), and the rgbah download is our side of a golden
       comparison (playbook §7).
 
-## M6 — The demo & package polish — est. 1–2 weeks
+## M6 — The demo & package polish ✅ (2026-12-15)
 
-- [ ] Cornell-box scene (procedural geometry + one area-ish light approximation
-      via omni; emissive panels) with glTF loading via `@lightmapper/io`
-- [ ] Baking UI: quality/bounces/bias/atlas-size controls, progress bar with
-      stage messages, cancel button, timing readouts
-- [ ] Result viewer: lightmapped scene rendered with the baked atlas
-      (WebGPU render pipeline in the demo; three.js adapter optional)
-- [ ] `tsup` builds + `exports` map for npm publish (ADR-0012 follow-through)
-- [ ] README refresh with real screenshots, browser support matrix
-- [ ] Capability gates: friendly errors for missing WebGPU / low limits
+- [x] Cornell-box scene (procedural geometry + one area-ish light approximation
+      via omni; emissive panels) with glTF loading via `@lightmapper/io` — the
+      demo's Cornell box is the frozen verification fixture (6 walls, two
+      boxes, an emissive ceiling panel, one omni + one faint directional); the
+      same geometry ships as a GLB exported by the demo, loaded back either
+      with its own `TEXCOORD_1` or unwrapped on load by the page's xatlas
+      worker, and a file picker takes any `.glb`/`.gltf` (with the files it
+      references)
+- [x] Baking UI: quality/bounces/bias/atlas-size controls, progress bar with
+      stage messages, cancel button, timing readouts — plus the denoiser
+      toggle; the readouts are per stage, and the totals are on screen
+- [x] Result viewer: lightmapped scene rendered with the baked atlas
+      (WebGPU render pipeline in the demo; three.js adapter optional) — a
+      small consumer of DESIGN §6's outputs: static meshes sample the finished
+      lightmap per fragment, a moving sphere is lit per vertex by the probes'
+      L2 SH, probe markers, orbit camera, exposure, unlit/albedo and
+      probes-only views, PNG/rgbah/probe downloads (ADR-0024)
+- [x] `tsup` builds + `exports` map for npm publish (ADR-0012 follow-through) —
+      ADR-0023: one ESM bundle per entry (+ the worker beside it), `.d.ts`,
+      WGSL bundled, npm dependencies external; the `development` condition
+      keeps the monorepo on source; `tools/check-packages.mjs` imports the
+      built entries in CI
+- [x] README refresh with real screenshots, browser support matrix
+- [x] Capability gates: friendly errors for missing WebGPU / low limits —
+      ADR-0021: the demo's probe card reports the adapter and the limits, the
+      bake refuses a device below a limit or a scene that does not fit with a
+      typed error naming the limit, and a private device can request a larger
+      `maxStorageBufferBindingSize`
 - **Exit criteria (the working demo):** open the Pages URL on a desktop
   browser → load/see the scene → click Bake → watch progress → see the scene
-  lit by its own baked lightmap + probes. This is the milestone the whole
-  roadmap exists for.
-
+  lit by its own baked lightmap + probes. **Met** by the deployed page: the
+  bake card is the first thing after the capability probe, bakes the Cornell
+  box (or a glTF of it, or your own file) and shows the result in the viewer,
+  with the older cards kept below as stage diagnostics.
 ## Post-M6 candidates (not scheduled)
 
 - Area lights (master/4.6-only; `lm_area_lights_inc.glsl` + `Light` fields)
-- `three.js` / Babylon adapters in `packages/adapters`
+- `three.js` / Babylon adapters in `packages/adapters` (the demo's viewer is a
+  consumer reference, not an adapter — ADR-0024)
+- EXR output and a full glTF texture pipeline in `@lightmapper/io` (KTX2,
+  `KHR_texture_transform`, a scene exporter with textures)
 - Streaming bake (atlas slices one-at-a-time for memory-constrained devices)
 - wasm accel-structure leaf (R8) and worker pool sharding
 - Optional OIDN-in-wasm denoiser as an alternative to JNLM
+- The visual parity check against a native Godot bake (needs a GPU machine;
+  playbook §7)

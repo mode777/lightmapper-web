@@ -1,21 +1,20 @@
 # Design
 
-*Last updated: 2026-12-13 (M5). This document is the **authoritative**
+*Last updated: 2026-12-15 (M6). This document is the **authoritative**
 specification for the public API, data contracts and WGSL binding map.
 Implementation files (TS + WGSL) must stay in lock-step with it.*
 
 ## 1. Public API sketch (M1 target; refinements welcome via ADR)
 
-> **Realized so far (ADR-0017):** `bakeGBuffer(scene, options)` (M2),
-> `bakeDirectLight(scene, options)` (M3), `bakeIndirectLight(scene,
-> options)` (M4) and `bakeLightmap(scene, options)` (M5) — one public entry
-> point per milestone over one internal pipeline. With M5 the stage graph is
-> complete: `bakeLightmap` runs all of it; the `bake()` below is that
-> function behind the `Lightmapper` class of the sketch, which is M6's
-> package polish (ADR-0020). All take the options that apply from the sketch
-> (`bias`, `atlasMaxSize`, `supersampling`, `denoise`,
-> `exposureNormalization`, `onProgress`, `device`) and resolve to
-> `{ ok: false, error }` or `{ ok: true, …readbacks, destroy() }`:
+> **Realized (ADR-0017, ADR-0020, ADR-0021):** `bakeGBuffer(scene, options)`
+> (M2), `bakeDirectLight(scene, options)` (M3), `bakeIndirectLight(scene,
+> options)` (M4), `bakeLightmap(scene, options)` (M5) — one public entry
+> point per milestone over one internal pipeline — and, fronting the last
+> one, the `Lightmapper` class of the sketch since M6. All take the options
+> that apply from the sketch (`bias`, `atlasMaxSize`, `supersampling`,
+> `denoise`, `exposureNormalization`, `onProgress`, `device`) and resolve to
+> `{ ok: false, error, message? }` or `{ ok: true, …readbacks, destroy() }`
+> (the class resolves with the sketch's names, below):
 >
 > ```ts
 > bakeGBuffer(scene, opts)       // → position / unocclude / normal atlases (M2)
@@ -38,6 +37,27 @@ Implementation files (TS + WGSL) must stay in lock-step with it.*
 >   // → warnings: string[] — Godot's WARN_PRINTs of the bake
 >   // → directLight / lightSource / probes / rayCount / probeRayCount — as above
 > ```
+>
+> ```ts
+> const baker = new Lightmapper({ device?, powerPreference?, maxStorageBufferBindingSize? });
+> await baker.prepare();           // optional: request the private device ahead of a bake
+> const result = await baker.bake(scene, lightmapOptions);   // = bakeLightmap, on the baker's device
+> if (result.ok) {
+>   result.lightmaps   // { width, height, data: Uint16Array /*rgbah*/ }[] — the finished lightmap, per slice
+>   result.meshRects; result.probes; result.shadowmasks; result.warnings;
+>   result.rayCount; result.probeRayCount; result.bounds;
+>   result.destroy()   // frees that bake; the device stays
+> }
+> baker.destroy()      // frees the private device (a supplied one is never touched)
+> ```
+>
+> **Capability gates (M6, ADR-0021).** Two typed failures are decided before
+> any GPU allocation and carry a `message` naming the limit:
+> `deviceLimitsTooLow` — a device limit below the number the driver relies on
+> (`driver/capabilities.ts`; every requirement is WebGPU's core default, so a
+> conformant device never meets it) — and `sceneExceedsDeviceLimits` — this
+> bake's atlas layers, largest storage buffer or widest readback staging
+> buffer does not fit the device.
 
 > **A lone flat mesh is refused** (ADR-0016, playbook §9.5): a scene whose
 > geometry lies in a single plane can produce an acceleration grid without
@@ -46,6 +66,8 @@ Implementation files (TS + WGSL) must stay in lock-step with it.*
 
 ```ts
 import { Lightmapper, BakeScene } from '@lightmapper/core';
+// glTF in (M6): `const { scene, warnings } = await loadGltf(glbBytes, { staticLights: true })`
+// from @lightmapper/io — the importer's conventions (ADR-0022).
 
 const baker = new Lightmapper({
   // device?: GPUDevice        — bring your own; otherwise a private one is created
@@ -60,14 +82,17 @@ scene.addMesh({
   positions: Float32Array,            // xyz *
   normals?: Float32Array,             // xyz; computed flat if omitted
   indices?: Uint32Array,              // triangle list; sequential if omitted
-  uv2?: Float32Array,                 // xy *; if omitted, unwrapped via xatlas (M1)
+  uv2?: Float32Array,                 // xy *; a bake requires it (`meshMissingUv2`) — Godot's
+                                      // importer (or @lightmapper/unwrap) generates it before the bake
+  uv?: Float32Array,                  // xy *; the material's own texture coordinates (glTF TEXCOORD_0)
   texelSize?: number,                 // world units per lightmap texel (unwrap hint)
   lightmapSizeHint?: [number, number],// texels; drives gbuffer image size (default 64×64)
   // Either user-supplied UV2-space images …
   albedoOnUv2?:  { width: number; height: number; data: Uint8Array },   // rgba8, alpha = opacity
   emissionOnUv2?:{ width: number; height: number; data: Uint16Array },  // rgbah
-  // … or material description rendered by @lightmapper/gbuffer (M2)
-  material?: GltfLikeMaterial,
+  // … or material description rendered by @lightmapper/gbuffer (M2; textures, alphaCutoff since M6)
+  material?: GltfLikeMaterial,        // baseColor(+texture), metallic/roughness(+texture),
+                                      // opacity, alphaCutoff, emission(+energy, +texture)
   cullMode?: 'back' | 'front' | 'none',
 });
 
@@ -107,6 +132,7 @@ const result = await baker.bake(scene, {
 
 if (result.ok) {
   result.lightmaps   // { width, height, slices, data: Uint16Array /*rgbah*/ }[]
+                     //   — the class's name for bakeLightmap's `lightmap`
   result.meshRects   // [{ slice, offset: [x,y], scale: [x,y] }] per addMesh
   result.probes      // { positions: Float32Array, sh9: Float32Array /* 9*3 per probe */ } | null
   result.shadowmasks // per-slice r8 arrays | null
@@ -139,6 +165,15 @@ Semantics notes:
 - **SH lightmaps (M4, `bakeDirectionalSH`).** Each ray adds
   `light × (¼, dir.y, dir.z, dir.x)` to four layers; after the bounce pass
   `lm_pack_l1.wgsl` stores L1 as ratios of L0 on a 0.5-centred scale (§6).
+- **Materials (M2; textures and the scissor M6).** The texture products are
+  Godot's `bake_render_uv2` pass (`MODE_RENDER_MATERIAL`): albedo = baseColor
+  × baseColorTexture, alpha = opacity × its alpha (with `alphaCutoff`, the
+  pass's 0/1 scissor), metallic ×= metallicRoughnessTexture.b (albedo ×
+  (1 − metallic)), emission = emission × emissionEnergy × emissiveTexture.
+  Textures are looked up through the mesh's `uv`, interpolated across each
+  lightmap chart (Godot rasterizes the surface with its material shader);
+  without `uv` they are looked up in UV2 space. `loadGltf` decodes sRGB
+  colour and emissive textures to linear.
 - **Finishing passes (M5, `bakeLightmap`).** Godot's order, each pass
   reading what the previous one wrote into the other of the two light
   textures: `_pack_l1` (SH) → `_denoise` (unless `denoise` is null) →
@@ -443,6 +478,11 @@ writes would not fit one.
   its textures are RGBH), so a texel is lit where alpha ≥ 0.5 — after the
   dilate that includes up to `4 × supersampling` texels of padding around
   every chart.
+- Consumers (M6): the `Lightmapper` class returns the finished lightmap as
+  `lightmaps` (the same arrays); `@lightmapper/io` turns a glTF document into
+  a `BakeScene`; the demo's viewer (ADR-0024) samples a lightmap slice over
+  each mesh's atlas rect and evaluates probe irradiance with the renderer's
+  constants — a reference for what a consumer has to do, not a package.
 - Shadowmasks (M5): `shadowmasks` is null unless `bakeShadowmask` was
   requested and the scene has a dynamic directional light; otherwise
   `{ width, height, data: Uint8Array }` per slice — the red channel of

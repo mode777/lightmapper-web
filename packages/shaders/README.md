@@ -80,7 +80,9 @@ See `docs/PORTING_PLAYBOOK.md` and `docs/DESIGN.md §5` for the full contract:
 | `lm_indirect_light_inc.wgsl` (shared) | `lm_compute.glsl#(indirect light)` | ✅ ported (M4) — `trace_indirect_light` / `trace_environment_color`, included by the secondary and probes kernels |
 
 All files are validated by `tools/wgsl-check` (naga) in CI
-(`npm run check:shaders` locally if you have Rust installed).
+(`npm run check:shaders` locally if you have Rust installed) — including the
+demo's result viewer shader (`demos/cornell/src/viewer/viewer.wgsl`, the one
+non-port kernel in the repo: it consumes a bake, ADR-0024).
 
 Several `GODOT-QUIRK` markers in the kernels describe upstream *quirks*
 that the port reproduces on purpose. From M3 (defects): no direct shadows

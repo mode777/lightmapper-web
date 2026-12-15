@@ -367,7 +367,13 @@ flow stage by stage. When wiring a new kernel:
 box's chrome-headless-shell with SwiftShader WebGPU and checks the result
 *analytically* — and `--stage m5` the finishing passes against a model of
 each kernel (`tools/selfcheck/m5-finishing-passes.js`; `--scenes-only` ≈ a
-minute, the fixture's bake ≈ nine). `--stage m2` (default) checks the G-buffer against the
+minute, the fixture's bake ≈ nine). `--stage m6` checks the whole demo: the M6 card's bake
+(stages and timings), its viewer's pixels read back offscreen (the red and green walls on
+their sides, a lit ceiling, the dynamic sphere lit by the probes where it was projected) and
+the glTF round trip on the deployed build — the same Cornell box exported and loaded back must
+reproduce the fixture's atlas layout and byte-identical acceleration buffers, and the
+unwrapped variant must run xatlas in the page's worker (`tools/selfcheck/m6-demo.js`; about a
+quarter of an hour on the box, its bake included). `--stage m2` (default) checks the G-buffer against the
 fixture geometry: wall positions exact to < 0.01 texel, the edge-expansion
 ring covered without bleed, and the un-occlusion mask predicted for every
 floor texel. `--stage m3` checks the direct lightmap against closed-form
@@ -737,3 +743,45 @@ the port's schedule (`planSeamBlendPasses`, stages/blendseams.ts) and
 pinned by its unit test and by the self-check's seam scenes. A third
 thing to know when looking: with the push constant's `debug` flag set the
 triangle pass turns magenta, since its debug output has alpha 1 (§5.25).
+
+## 10. The glTF adapter (M6)
+
+`@lightmapper/io` is not a port of a single file: it reproduces the parts of
+Godot's glTF and scene import that decide what the lightmapper receives.
+Read these before changing it (pinned commit, paths in the reference
+checkout):
+
+| Unit | Source | What it decides |
+|---|---|---|
+| winding | `GLTFDocument::_parse_meshes` | every triangle's last two indices are swapped ("convert ccw to cw for front face") — ADR-0014's convention is *not* glTF's |
+| UV sets | `_parse_meshes`, `_parse_materials` | `TEXCOORD_0` is the material's UV, `TEXCOORD_1` the lightmap UV; Godot remaps both through the material's `texCoord` fields and samples every texture through the primary set |
+| lightmap UVs | `ResourceImporterScene::_generate_meshes` → `ImporterMesh::lightmap_unwrap_cached` | an importer *option* (default: static light baking, no lightmap UVs); when on, xatlas with the node's **scale** only, degenerate triangles (squared edge < FLT_EPSILON) dropped, the soup rebuilt from the original vertices via xref, and the mesh's lightmap size hint set to the unwrap atlas' size |
+| the callback | `modules/xatlas_unwrap/register_types.cpp` | `fixWinding`, padding 1, `maxChartSize` 4094, `blockAlign`, `texelsPerUnit = 1/texel_size` — ported in `packages/unwrap`; the degenerate filter and the scale live in the *caller* (`unwrapForLightmap`) |
+| geometry | `LightmapGI::_bake` | positions by the node's world transform; normals by `basis.inverse().transposed()` normalized; a mesh without UV2 or normals is skipped by `_find_meshes_and_lights` — the port refuses the bake instead |
+| materials | `bake_render_uv2` + `MODE_RENDER_MATERIAL` | albedo = baseColor × texture, alpha (0/1 under an alpha scissor), ORM.b = metallic (albedo × (1 − metallic)), emission × energy; sRGB colour/emissive textures decode before filtering |
+| lights | `GLTFLight::to_node`, `LightmapGI::_bake` | `KHR_lights_punctual` → Light3D: range clamped 0…4096, attenuation 2, spot inner/outer → `spot_attenuation` by the importer's line of best fit, direction = −Z of the node, shadow blur 1.0, **bake mode left at Light3D's default (dynamic)** — `staticLights: true` is the port's option for a lightmap bake |
+
+Rules that cost a debugging session if forgotten:
+
+1. **A glTF's front faces are counter-clockwise; this repo's are clockwise.**
+   Forgetting the swap lights every surface from behind (the kernels derive
+   the bias direction and front/back hits from the winding — ADR-0014).
+2. **An identity transform must be skipped.** Godot normalizes every normal
+   (`normal_xform.xform(n).normalized()`); adding `+0` to a component turns
+   `−0` into `+0`, which breaks a byte-exact export/import round trip for no
+   behavioural reason. The adapter keeps the arrays untouched when the world
+   matrix is exactly identity.
+3. **The unwrap's atlas size *is* the lightmap size hint** (256² for a wall
+   at 50 texels per unit, not the 64×64 fallback). A scene that keeps
+   `TEXCOORD_1` gets Godot's 64×64 fallback unless
+   `mesh.extras.lightmap_size_hint` says otherwise — a PORT addition, because
+   Godot ignores extras and the demo's round trip needs the sizes.
+4. **Godot's importer is not a validator.** Missing `POSITION` is an error;
+   missing `NORMAL` gets glTF's flat normals (Godot skips such surfaces in
+   the unwrap — a deviation ADR-0022 records); morph targets bake in the base
+   shape; skinned meshes in their bind pose; compressed textures and
+   non-triangle primitives cannot be honoured and are reported as warnings
+   where they change a result.
+5. **No UV2 is a refusal, not a crash.** The bake's `meshMissingUv2` covers a
+   mesh that reached it unwrapped; the loader is where UV2 comes from.
+

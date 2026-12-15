@@ -1,6 +1,6 @@
 # Architecture
 
-*Last updated: 2026-12-13 (M5: the finishing passes). Keep this document current with reality.*
+*Last updated: 2026-12-15 (M6: the demo and package polish). Keep this document current with reality.*
 
 ## 1. Mission & non-goals
 
@@ -22,7 +22,10 @@ Godot 4.5's RD lightmapper for the features that matter on the web.
                         ┌──────────────────────────────────────────────────────────┐
                         │                      Browser (main thread)               │
                         │                                                          │
-  glTF / raw buffers ──▶│  BakeScene (packages/core)                               │
+  glTF / raw buffers ──▶│  @lightmapper/io: GLB/.gltf → BakeScene (M6)             │
+                        │   + @lightmapper/unwrap (importer path, worker)          │
+                        │                                                          │
+                        │  BakeScene (packages/core)                               │
   meshes, lights,       │   ├── MeshInput: positions/normals/uv2/indices           │
   probes, environment   │   │     + albedoOnUv2 / emissionOnUv2 images             │
                         │   │     (rendered by packages/gbuffer or user-supplied)  │
@@ -50,8 +53,9 @@ Godot 4.5's RD lightmapper for the features that matter on the web.
                         │   ├── region-chunked dispatches, await onSubmitted…()     │
                         │   └── progress / cancellation callbacks                   │
                         │                                                          │
-                        │  result → packages/io (rgbah arrays, PNG, EXR)           │
-                        │           → packages/adapters (three.js …)               │
+                        │  result → rgbah arrays / PNG downloads                   │
+                        │           → the demo's viewer (M6): lightmap + probes    │
+                        │           → packages/adapters (three.js …) — post-M6     │
                         └──────────────────────────────────────────────────────────┘
                                         │
                                         ▼
@@ -66,10 +70,10 @@ Godot 4.5's RD lightmapper for the features that matter on the web.
 | `@lightmapper/shaders` | WGSL kernels + shared struct declarations; consumed as source strings | M2 ✅ (dilate, raster, unocclude, common/trace includes) → M3 ✅ (primary; params + direct-light includes) → M4 ✅ (secondary, light probes, pack L1; indirect-light include) → M5 ✅ (denoise + its shadowmask twin, dilate + twin, blend-seams lines/triangles; dilate and denoise includes) |
 | `@lightmapper/unwrap` | watlas wrapper with Godot's chart/pack presets | M1 |
 | `@lightmapper/gbuffer` | Rasterizes albedo/emission-on-UV2 from glTF-ish materials (replaces Godot's `bake_render_uv2`) | M2 ✅ (minimal CPU rasterizer) |
-| `@lightmapper/io` | glTF input, rgbah/PNG/EXR output, Float16 helpers | M6 (input earlier if needed) |
-| `@lightmapper/adapters` | three.js integration helpers | M6 |
+| `@lightmapper/io` | glTF 2.0 input: GLB/`.gltf` → `BakeScene`, with Godot's import conventions (ADR-0022) | M6 ✅ (output: rgbah arrays + PNG downloads; EXR is post-M6) |
+| `@lightmapper/adapters` | three.js integration helpers | post-M6 (the demo's viewer consumes the outputs directly, ADR-0024) |
 | `tools/wgsl-check` | naga validation of all `.wgsl` (CI gate) | M0 ✅ |
-| `demos/cornell` | The GitHub Pages demo | M0 (shell) ✅ → stage cards for M2–M4 ✅ → M6 (full bake UI) |
+| `demos/cornell` | The GitHub Pages demo: the M6 bake card and viewer, stage diagnostics for M2–M5 | M0 (shell) ✅ → stage cards M2–M5 ✅ → M6 ✅ |
 
 ## 4. Bake pipeline (port of `LightmapperRD::bake`)
 
@@ -136,6 +140,21 @@ Stage-by-stage mapping from Godot's `lightmapper_rd.cpp` to this repo:
   next stage needs (ADR-0017). A registry tracks every resource of the
   bake; the orchestrator frees them all on success (`destroy()`), failure
   or cancellation.
+- **The class fronting the graph.** `Lightmapper` (ADR-0021) owns a device
+  (created on first use, reused, never a caller's to destroy), runs
+  `bakeLightmap` per bake and returns the DESIGN §1 names. Its capability
+  gates run before the first GPU allocation: a device below a limit the
+  driver needs (`driver/capabilities.ts`, all core defaults) or a scene whose
+  atlas layers or buffers do not fit fails with a typed error that names the
+  limit — otherwise WebGPU's silent validation errors would leave an empty
+  lightmap behind a "successful" bake.
+- **glTF in.** `@lightmapper/io` maps a glTF node graph onto `BakeScene` with
+  Godot's import conventions: the ccw→cw index swap, `TEXCOORD_1` or an
+  xatlas unwrap at load (the importer's path, hosted in a worker in the
+  browser), world-space positions and inverse-transpose normals, materials
+  as the gbuffer's products, `KHR_lights_punctual` lights (ADR-0022). A
+  primitive without UV2 and without unwrapping is refused by the bake, not
+  silently baked.
 - **Pre-flight refusal.** WebGPU rejects zero-sized storage bindings, so a
   bake whose acceleration structure is empty is refused before any GPU
   allocation, with an explanation. That state is real: a lone flat mesh can
@@ -193,8 +212,15 @@ Stage-by-stage mapping from Godot's `lightmapper_rd.cpp` to this repo:
   shadowmask raw, denoised, absent and duplicated; on the fixture, every
   texel's coverage after the dilate and the smoothing. The models read what
   the kernels read: the bake's un-finished lightmap, the albedo atlas and a
-  G-buffer bake of the same scene. All four stages catch silent
-  driver/kernel regressions (WebGPU validation errors never throw). A
+  G-buffer bake of the same scene. `--stage m6`
+  (`tools/selfcheck/m6-demo.js`): the working demo — the card's bake
+  (stages and timings), the result viewer's own pixels read back offscreen
+  (red and green walls on their sides, a lit ceiling, a dynamic sphere lit by
+  the probes at its projected place), and the glTF round trip on the
+  deployed build (the same Cornell box through `@lightmapper/io` reproduces
+  the fixture's atlas layout and byte-identical acceleration buffers; the
+  unwrapped variant runs xatlas in the page's worker). All five stages catch
+  silent driver/kernel regressions (WebGPU validation errors never throw). A
   passing run says the kernels equal the *math* on software WebGPU — not
   parity with a real GPU or with native Godot, which is what the goldens
   below are for. The verdict logic is unit-tested
@@ -202,8 +228,14 @@ Stage-by-stage mapping from Godot's `lightmapper_rd.cpp` to this repo:
   against a stub bake in the unit tests (the M4 one including its fixture
   part), the M5 harness against a *model-consistent* stub — one that runs
   the check's own reference models, so every micro-scene check must pass
-  against it — and the driver's dispatch loops are tested against a
-  recording fake device that also applies WebGPU's pipeline-constant rule.
+  against it — the M6 verdict against synthetic frames and a stub page — and
+  the driver's dispatch loops are tested against a recording fake device that
+  also applies WebGPU's pipeline-constant rule.
+- **Packages (CI):** `npm run build:packages` (tsup; ADR-0023) then
+  `tools/check-packages.mjs`, which imports every `dist` entry and checks the
+  public surface, the worker URLs and the bundled WGSL. The exports map keeps
+  a `development` condition on source, so the monorepo's tests and Vite
+  builds never need the dist.
 - **Golden (optional, on-GPU machines):** stage dumps compared against native
   Godot `DEBUG_TEXTURES` output — methodology in `PORTING_PLAYBOOK.md §7`.
   None has been run yet (no GPU machine so far); the demo's M5 card can load
