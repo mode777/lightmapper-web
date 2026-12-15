@@ -5,7 +5,8 @@ package that bakes lightmap atlases and light probes for arbitrary scenes —
 no engine, no server, no native build step. Feed it meshes, lights and an
 environment; get HDR lightmaps back.
 
-> Status: **M6 done — the demo works end to end.** Open the [Pages
+> Status: **M6 done — the demo works end to end, verified on the deployed
+> site.** Open the [Pages
 > demo](https://mode777.github.io/lightmapper-web/), pick the Cornell box
 > (procedural, the same box as glTF with its own lightmap UVs or unwrapped on
 > load, or your own `.glb`), click **Bake**, and watch the finished scene lit

@@ -373,11 +373,12 @@ Everything here is unit-testable without a GPU.
   bake card is the first thing after the capability probe, bakes the Cornell
   box (or a glTF of it, or your own file) and shows the result in the viewer,
   with the older cards kept below as stage diagnostics; the analytic check
-  passes on the deployed build (2026-12-15). A human's look at the deployed
-  page — the bake card, its progress and timings, the viewer — is the
-  remaining confirmation of the verification model's visual step; the
-  visual-parity check against a native Godot bake stays open with the
-  earlier milestones (needs a GPU machine).
+  passes on the deployed build (2026-12-15), and a human verified the
+  deployed page on the desktop (2026-12-15): the bake card, its progress and
+  timings, the viewer lit by its own lightmap and probes. Optional, and still
+  open: the visual-parity check against a native Godot bake when a GPU
+  machine is available (playbook §7).
+
 ## Post-M6 candidates (not scheduled)
 
 - Area lights (master/4.6-only; `lm_area_lights_inc.glsl` + `Light` fields)
