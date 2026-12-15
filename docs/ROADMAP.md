@@ -342,12 +342,34 @@ Everything here is unit-testable without a GPU.
       bake refuses a device below a limit or a scene that does not fit with a
       typed error naming the limit, and a private device can request a larger
       `maxStorageBufferBindingSize`
+- **Verified** on software WebGPU with `tools/verify-demo-remote.py --stage
+  m6`: the M6 card itself (low quality, one bounce, denoiser on) baked the
+  fixture to 1024×512 × 2 slices at 32 rays per texel, 406 probes × 64 rays,
+  no warnings, in 471 s on the box — un-occlude 3.6 s, direct light 118 s,
+  bounces 293 s, probes 0.9 s, denoise 55 s — and its stage messages and
+  timings cover the whole pipeline. The viewer's frame — rendered offscreen
+  and read back, since a WebGPU canvas photographs white on the box — shows
+  the red wall left of the green (r/g 1.74 against 0.72), a lit ceiling and
+  floor well above the dark corner outside the room's opening (230 / 188 /
+  11 of 255 at exposure 2), and the dynamic sphere: all 835 pixels it changes
+  lie within 26.5 px of where the camera projects it, lit (mean 192), so the
+  probes light a surface that is not in the lightmap; the lit view differs
+  from the unlit albedo view in 60,861 pixels; no uncaptured GPU error. The
+  same scene through glTF, on the build's own loader and exporter: the
+  fixture exported to a 13.1 KiB GLB and loaded back through `TEXCOORD_1`
+  reproduces the atlas layout (1024×512 × 2) and byte-identical
+  acceleration buffers (130,108 plotted indices; all seven buffer hashes
+  equal), and the unwrapped variant runs xatlas in the page's worker (68 ms,
+  512×512 × 2 slices, UV2 in 0–1). The 480×270 frame is
+  `docs/images/m6-view.png` (`--view`).
 - **Exit criteria (the working demo):** open the Pages URL on a desktop
   browser → load/see the scene → click Bake → watch progress → see the scene
   lit by its own baked lightmap + probes. **Met** by the deployed page: the
   bake card is the first thing after the capability probe, bakes the Cornell
   box (or a glTF of it, or your own file) and shows the result in the viewer,
-  with the older cards kept below as stage diagnostics.
+  with the older cards kept below as stage diagnostics; the analytic check
+  passes on the build and humans verify the page on the Pages deployment
+  after merge (the deploy is automatic from `main`).
 ## Post-M6 candidates (not scheduled)
 
 - Area lights (master/4.6-only; `lm_area_lights_inc.glsl` + `Light` fields)

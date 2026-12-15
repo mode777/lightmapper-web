@@ -373,7 +373,7 @@ their sides, a lit ceiling, the dynamic sphere lit by the probes where it was pr
 the glTF round trip on the deployed build — the same Cornell box exported and loaded back must
 reproduce the fixture's atlas layout and byte-identical acceleration buffers, and the
 unwrapped variant must run xatlas in the page's worker (`tools/selfcheck/m6-demo.js`; about a
-quarter of an hour on the box, its bake included). `--stage m2` (default) checks the G-buffer against the
+ten minutes on the box, its bake included). `--stage m2` (default) checks the G-buffer against the
 fixture geometry: wall positions exact to < 0.01 texel, the edge-expansion
 ring covered without bleed, and the un-occlusion mask predicted for every
 floor texel. `--stage m3` checks the direct lightmap against closed-form
