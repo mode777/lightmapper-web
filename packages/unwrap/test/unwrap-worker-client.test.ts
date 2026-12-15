@@ -45,6 +45,7 @@ const soup = {
   positions: new Float32Array(9),
   normals: new Float32Array(9),
   uv2: new Float32Array(6),
+  sourceVertex: new Uint32Array(3),
   triangleCount: 1,
   sizeHint: [8, 8] as [number, number],
   droppedTriangles: 0,

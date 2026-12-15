@@ -187,6 +187,12 @@ export interface LightmapUnwrapped {
   normals: Float32Array;
   /** Normalized atlas-space UV2 per soup corner (`uv / width`, `uv / height`, binary32). */
   uv2: Float32Array;
+  /**
+   * Per soup corner, the ORIGINAL vertex it was rebuilt from (the output
+   * vertex's xref) — lets a caller carry other per-vertex attributes (a
+   * material UV) across the rebuild.
+   */
+  sourceVertex: Uint32Array;
   triangleCount: number;
   /** The unwrap atlas size in texels — Godot's lightmap size hint of the mesh. */
   sizeHint: [number, number];
@@ -223,12 +229,14 @@ function rebuildSoup(positions: Float32Array, normals: Float32Array, result: Unw
   const outPositions = new Float32Array(triangleCount * 9);
   const outNormals = new Float32Array(triangleCount * 9);
   const outUv2 = new Float32Array(triangleCount * 6);
+  const sourceVertex = new Uint32Array(triangleCount * 3);
   for (let t = 0; t < triangleCount; t++) {
     for (let k = 0; k < 3; k++) {
       const outputVertex = result.indices[t * 3 + k]!;
-      const sourceVertex = result.vertexMap[outputVertex]!;
-      outPositions.set(positions.subarray(sourceVertex * 3, sourceVertex * 3 + 3), (t * 3 + k) * 3);
-      outNormals.set(normals.subarray(sourceVertex * 3, sourceVertex * 3 + 3), (t * 3 + k) * 3);
+      const source = result.vertexMap[outputVertex]!;
+      sourceVertex[t * 3 + k] = source;
+      outPositions.set(positions.subarray(source * 3, source * 3 + 3), (t * 3 + k) * 3);
+      outNormals.set(normals.subarray(source * 3, source * 3 + 3), (t * 3 + k) * 3);
       outUv2.set(result.uv.subarray(outputVertex * 2, outputVertex * 2 + 2), (t * 3 + k) * 2);
     }
   }
@@ -236,6 +244,7 @@ function rebuildSoup(positions: Float32Array, normals: Float32Array, result: Unw
     positions: outPositions,
     normals: outNormals,
     uv2: outUv2,
+    sourceVertex,
     triangleCount,
     sizeHint: result.sizeHint,
   };
@@ -343,6 +352,8 @@ export interface UnwrappedSoup {
   normals: Float32Array;
   /** Normalized atlas-space UV2 per soup corner. */
   uv2: Float32Array;
+  /** Per soup corner, the original vertex it was rebuilt from (the output vertex's xref). */
+  sourceVertex: Uint32Array;
   triangleCount: number;
   /** Lightmap image dimensions this mesh expects (size hint). */
   sizeHint: [number, number];

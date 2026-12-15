@@ -45,6 +45,7 @@ export type UnwrapResponseMessage =
         positions: Float32Array;
         normals: Float32Array;
         uv2: Float32Array;
+        sourceVertex: Uint32Array;
         triangleCount: number;
         sizeHint: [number, number];
         droppedTriangles: number;
@@ -90,13 +91,19 @@ self.addEventListener('message', async (event: MessageEvent<UnwrapRequestMessage
           positions: result.positions,
           normals: result.normals,
           uv2: result.uv2,
+          sourceVertex: result.sourceVertex,
           triangleCount: result.triangleCount,
           sizeHint: result.sizeHint,
           droppedTriangles: result.droppedTriangles,
         },
       };
       if (response.type === 'lightmap') {
-        transfer = [response.result.positions.buffer as ArrayBuffer, response.result.normals.buffer as ArrayBuffer, response.result.uv2.buffer as ArrayBuffer];
+        transfer = [
+          response.result.positions.buffer as ArrayBuffer,
+          response.result.normals.buffer as ArrayBuffer,
+          response.result.uv2.buffer as ArrayBuffer,
+          response.result.sourceVertex.buffer as ArrayBuffer,
+        ];
       }
     }
     (self as unknown as Worker).postMessage(response, transfer);
