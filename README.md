@@ -20,7 +20,7 @@ environment; get HDR lightmaps back.
 > [roadmap](docs/ROADMAP.md).
 
 <p align="center">
-  <img src="docs/images/m6-view.png" width="720" alt="The M6 demo: the Cornell box lit by its baked lightmap, a dynamic sphere lit by the baked light probes">
+  <img src="docs/images/m6-view.png" width="480" alt="The M6 demo: the Cornell box lit by its baked lightmap, a dynamic sphere lit by the baked light probes">
   <br><em>The M6 viewer: the Cornell box lit by its own lightmap; the sphere is a
   dynamic object lit only by the baked light probes (the verification box's
   offscreen frame, <code>--stage m6 --view</code>).</em>

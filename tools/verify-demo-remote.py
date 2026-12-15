@@ -48,7 +48,7 @@ Usage (from the repo root, after `npm run build:demo`):
     python3 tools/verify-demo-remote.py --url https://mode777.github.io/lightmapper-web/
     python3 tools/verify-demo-remote.py --stage m4 --scenes-only
     python3 tools/verify-demo-remote.py --stage m5 --scenes-only
-    python3 tools/verify-demo-remote.py --stage m6
+    python3 tools/verify-demo-remote.py --stage m6 --view out.png
 
 The `--url` form skips the upload and checks the *deployed* site instead of a
 local build (run it after the Pages deploy goes green). M3 takes a few minutes
@@ -104,19 +104,19 @@ FLAGS = [
 # M5 is M4's bake plus the finishing passes on top (the denoiser over every
 # lit texel of the fixture), with the demo's defaults for the rest: denoiser
 # on, the seamed platform in the scene.
-# M6 runs the demo card itself: low quality, one bounce, a 512² atlas (the
-# fixture's meshes need 512² slices anyway: a 256² wall plus padding); the
-# card's viewer then renders its frames and the check compares the glTF
-# round trip on the page's own loader/exporter (about a quarter of an hour
-# on the box, the bake included).
+# M6 runs the demo card itself: low quality, one bounce, the 1024 atlas (its
+# layout is 1024×512 × 2 slices — fewer texels than the 512-limit search's six
+# 512² slices); the card's viewer then renders its frames and the check
+# compares the glTF round trip on the page's own loader/exporter (about ten
+# minutes on the box, the bake included).
 STAGE_QUERY = {
     "m2": "autorun",
     "m3": "autorun=m3&quality=low",
     "m4": "autorun=m4&quality=low&bounces=1",
     "m5": "autorun=m5&quality=low&bounces=1",
-    "m6": "autorun=m6&quality=low&bounces=1&atlas=512&denoise=1&scene=procedural",
+    "m6": "autorun=m6&quality=low&bounces=1&atlas=1024&denoise=1&scene=procedural",
 }
-STAGE_DEADLINE = {"m2": 240, "m3": 1800, "m4": 2700, "m5": 4800, "m6": 3600}
+STAGE_DEADLINE = {"m2": 240, "m3": 1800, "m4": 2700, "m5": 4800, "m6": 1800}
 
 
 def poll_js(stage: str) -> str:
@@ -486,7 +486,7 @@ def main():
             while time.time() < deadline:
                 res = call("Runtime.evaluate", {"expression": POLL, "returnByValue": True})
                 state = json.loads(res["result"]["value"])
-                text = (state.get("status") or "")
+                text = (state.get("status") or "").lower()
                 if "baked" in text or "failed" in text or "threw" in text:
                     break
                 time.sleep(2)
@@ -502,7 +502,7 @@ def main():
                 time.sleep(1)
             state = {"status": None, "headings": []}
         selfcheck = None
-        if (QUERY and state and "baked" in (state.get("status") or "")) or (not QUERY and state is not None):
+        if (QUERY and state and "baked" in (state.get("status") or "").lower()) or (not QUERY and state is not None):
             # awaitPromise: the self-check bakes its micro-scenes inside the page.
             res = call("Runtime.evaluate", {"expression": SELFCHECK, "returnByValue": True, "awaitPromise": True},
                        timeout=DEADLINE)
@@ -1097,8 +1097,9 @@ def check_m6(selfcheck: dict) -> bool:
         fail("no viewer frames")
     else:
         print(f"  viewer: mean luminance {viewer['meanLuminance']}/255, left r/g {viewer.get('leftRatio')} "
-              f"against right {viewer.get('rightRatio')}, ceiling {viewer.get('topLuminance')} against floor "
-              f"{viewer.get('bottomLuminance')}, sphere at {viewer.get('spherePixels')} changed "
+              f"against right {viewer.get('rightRatio')}, ceiling / floor / frame corner luminance "
+              f"{viewer.get('topLuminance')} / {viewer.get('bottomLuminance')} / {viewer.get('cornerLuminance')}, "
+              f"sphere at {viewer.get('spherePixels')} changed "
               f"{viewer.get('changed')} px ({viewer.get('changedNearSphere')} near it, mean "
               f"{viewer.get('changedLuminance')}/255), lit vs albedo {viewer.get('albedoDiff')} px")
         if not viewer.get("ok"):
@@ -1133,6 +1134,8 @@ def main():
     parser.add_argument("--stage", choices=sorted(STAGE_QUERY), default="m2",
                         help="which milestone stage to run (default: m2, the G-buffer)")
     parser.add_argument("--screenshot", default=None, help="download the page screenshot to this path")
+    parser.add_argument("--view", default=None,
+                        help="with --stage m6: save the viewer's own frame (PNG, offscreen readback) to this path")
     parser.add_argument("--url", default=None,
                         help="check the deployed site at this URL instead of a local build")
     parser.add_argument("--scenes-only", action="store_true",
@@ -1219,6 +1222,13 @@ def main():
     if result_line is None:
         sys.exit("FAIL: the page never reported a result")
     state = json.loads(result_line[len("RESULT "):])
+    view = ((state.get("selfcheck") or {}).get("view") or {})
+    if args.view and view.get("png"):
+        import binascii
+        b64 = view["png"].split(",", 1)[1]
+        with open(args.view, "wb") as f:
+            f.write(binascii.a2b_base64(b64))
+        print(f"viewer frame: {args.view} ({view.get('width')}×{view.get('height')})")
     status = state.get("status") or ""
     print("status:", status)
     for h in state.get("headings") or []:

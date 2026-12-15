@@ -69,8 +69,19 @@
     return regionStats(pixels, width, fx0 * width, fy0 * height, fx1 * width, fy1 * height);
   }
 
-  /** The viewer's verdict from its frames — the page evaluates this; the unit test feeds it synthetic frames. */
-  function viewerVerdict(frames, expectedCenter) {
+  /** A small square of pixels around a projected world point. */
+  function windowAround(pixels, width, height, at, half) {
+    if (at === null || !(at.w > 0)) return { r: 0, g: 0, b: 0, lum: 0, count: 0 };
+    return regionStats(pixels, width, at.x - half, at.y - half, at.x + half + 1, at.y + half + 1);
+  }
+
+  /**
+   * The viewer's verdict from its frames. `samples` are projected world
+   * points (projectToPixel): the red wall, the green wall, the ceiling, the
+   * floor and the dynamic sphere's centre (with its reach in pixels). The
+   * page projects them; the unit test passes synthetic coordinates.
+   */
+  function viewerVerdict(frames, samples) {
     const { lit, noDynamic } = frames;
     const { width, height, pixels } = lit;
     const checks = {};
@@ -79,31 +90,49 @@
     checks.meanLuminance = round(all.lum, 2);
     if (all.lum < 12) fail.push(`the frame is nearly black (mean luminance ${all.lum.toFixed(1)} of 255)`);
 
-    // Red wall on the left, green wall on the right (the room's own colours).
-    const left = region(pixels, width, height, 0.02, 0.2, 0.14, 0.45);
-    const right = region(pixels, width, height, 0.86, 0.2, 0.98, 0.45);
+    // Red wall on the left, green wall on the right: the room's own colours,
+    // sampled where those walls were projected.
+    const left = windowAround(pixels, width, height, samples.leftWall, 6);
+    const right = windowAround(pixels, width, height, samples.rightWall, 6);
     checks.left = { r: round(left.r, 2), g: round(left.g, 2), b: round(left.b, 2) };
     checks.right = { r: round(right.r, 2), g: round(right.g, 2), b: round(right.b, 2) };
     const leftRatio = left.r / Math.max(1, left.g);
     const rightRatio = right.r / Math.max(1, right.g);
     checks.leftRatio = round(leftRatio, 3);
     checks.rightRatio = round(rightRatio, 3);
-    if (!(leftRatio > 1.35 && leftRatio > 1.3 * rightRatio)) {
-      fail.push(`the left side of the frame is not the red wall (r/g ${leftRatio.toFixed(2)} against ${rightRatio.toFixed(2)} on the right)`);
-    }
-    if (!(rightRatio < 0.85 && 1.3 * rightRatio < leftRatio)) {
-      fail.push(`the right side of the frame is not the green wall (r/g ${rightRatio.toFixed(2)} against ${leftRatio.toFixed(2)} on the left)`);
+    if (!(samples.leftWall && samples.leftWall.w > 0)) fail.push('the red wall point did not project in front of the camera');
+    if (!(samples.rightWall && samples.rightWall.w > 0)) fail.push('the green wall point did not project in front of the camera');
+    if (!(left.count > 0 && right.count > 0)) {
+      fail.push('a wall sample has no pixels');
+    } else {
+      if (!(leftRatio > 1.25 && leftRatio > 1.15 * rightRatio)) {
+        fail.push(`the left wall is not red (r/g ${leftRatio.toFixed(2)} against ${rightRatio.toFixed(2)} on the right)`);
+      }
+      if (!(rightRatio < 0.95 && 1.15 * rightRatio < leftRatio)) {
+        fail.push(`the right wall is not green (r/g ${rightRatio.toFixed(2)} against ${leftRatio.toFixed(2)} on the left)`);
+      }
     }
 
-    // The ceiling: close to the lamp, unshadowed upstream — the brightest band.
-    const top = region(pixels, width, height, 0.2, 0.02, 0.8, 0.12);
-    const bottom = region(pixels, width, height, 0.2, 0.88, 0.8, 0.98);
+    // The ceiling (close to the lamp, unshadowed upstream) and the floor are
+    // lit — sampled at projected points — and the ceiling is far brighter
+    // than the dark background outside the room's front opening, which the
+    // frame's top-left corner is.
+    const top = windowAround(pixels, width, height, samples.ceiling, 6);
+    const bottom = windowAround(pixels, width, height, samples.floor, 6);
+    const corner = regionStats(pixels, width, 0, 0, Math.max(2, Math.round(width * 0.02)), Math.max(2, Math.round(height * 0.04)));
     checks.topLuminance = round(top.lum, 2);
     checks.bottomLuminance = round(bottom.lum, 2);
-    if (!(top.lum > 40)) fail.push(`the ceiling band is dark (mean luminance ${top.lum.toFixed(1)}) — the lightmap is not sampled`);
-    if (!(top.lum > 1.15 * bottom.lum)) fail.push(`the ceiling is not brighter than the floor (${top.lum.toFixed(1)} vs ${bottom.lum.toFixed(1)})`);
+    checks.cornerLuminance = round(corner.lum, 2);
+    if (!(top.count > 0 && bottom.count > 0)) {
+      fail.push('the ceiling or floor sample has no pixels');
+    } else {
+      if (!(top.lum > 60)) fail.push(`the ceiling is dark (mean luminance ${top.lum.toFixed(1)}) — the lightmap is not sampled`);
+      if (!(bottom.lum > 40)) fail.push(`the floor is dark (mean luminance ${bottom.lum.toFixed(1)}) — the lightmap is not sampled`);
+      if (!(top.lum > 1.5 * corner.lum)) fail.push(`the ceiling (${top.lum.toFixed(1)}) is not far brighter than the frame corner (${corner.lum.toFixed(1)}) — the room is not where the camera looks`);
+    }
 
     // The dynamic sphere: pixels change where it was projected, and they are lit.
+    const expectedCenter = samples.sphere;
     let changed = 0;
     let nearCenter = 0;
     let changedLum = 0;
@@ -114,14 +143,14 @@
       changed++;
       const x = (i / 4) % width;
       const y = Math.floor(i / 4 / width);
-      if (expectedCenter !== null && Math.hypot(x - expectedCenter.x, y - expectedCenter.y) <= expectedCenter.reach) nearCenter++;
+      if (expectedCenter !== null && expectedCenter.w > 0 && Math.hypot(x - expectedCenter.x, y - expectedCenter.y) <= expectedCenter.reach) nearCenter++;
       changedLum += 0.2126 * pixels[i] + 0.7152 * pixels[i + 1] + 0.0722 * pixels[i + 2];
     }
     checks.changed = changed;
     checks.changedNearSphere = nearCenter;
     checks.changedLuminance = changed > 0 ? round(changedLum / changed, 2) : 0;
     if (changed < 120) fail.push(`the dynamic sphere changed only ${changed} pixels — it is not drawn`);
-    if (expectedCenter === null) fail.push('the sphere could not be projected (no camera)');
+    if (expectedCenter === null || !(expectedCenter.w > 0)) fail.push('the sphere could not be projected (no camera)');
     else if (nearCenter < 0.6 * changed) fail.push(`${changed - nearCenter} of ${changed} changed pixels are away from the projected sphere`);
     if (!(changedLum / Math.max(1, changed) > 8)) fail.push('the dynamic sphere is black — the probes light nothing');
 
@@ -239,24 +268,43 @@
       report.timings.rows = summary.timings.map((t) => ({ stage: t.stage, seconds: round(t.seconds, 3) }));
     }
 
-    // Freeze the sphere so the expected position and the frames agree.
+    // Freeze the sphere so the expected position and the frames agree, and
+    // pick a display exposure where the ceiling is not tone-mapped to white
+    // (the card's slider is read on every frame; the original value returns).
     const animate = typeof document !== 'undefined' ? document.getElementById('m6-animate') : null;
     if (animate) animate.checked = false;
+    const exposureInput = typeof document !== 'undefined' ? document.getElementById('m6-exposure') : null;
+    const savedExposure = exposureInput ? exposureInput.value : null;
+    if (exposureInput) exposureInput.value = '2';
     const width = 480;
     const height = 270;
-    const lit = await dbg.m6.renderPixels({ width, height, frame: { dynamic: true, showStatic: true } });
-    const noDynamic = await dbg.m6.renderPixels({ width, height, frame: { dynamic: false } });
-    const albedo = await dbg.m6.renderPixels({ width, height, frame: { dynamic: false, unlit: true } });
+    let lit;
+    let noDynamic;
+    let albedo;
+    try {
+      lit = await dbg.m6.renderPixels({ width, height, frame: { dynamic: true, showStatic: true } });
+      noDynamic = await dbg.m6.renderPixels({ width, height, frame: { dynamic: false } });
+      albedo = await dbg.m6.renderPixels({ width, height, frame: { dynamic: false, unlit: true } });
+    } finally {
+      if (exposureInput && savedExposure !== null) exposureInput.value = savedExposure;
+    }
     if (lit === null || noDynamic === null || albedo === null) {
       report.viewer = { ok: false, fail: ['the viewer has no scene (no bake?)'] };
     } else {
       const camera = dbg.m6.cameraState();
       const view = dbg.orbitView(camera, width / height);
-      const center = dbg.projectToPixel(view.viewProj, [0.0, 0.55, 0.65], width, height);
-      const sphereRadius = 0.3;
-      const edge = dbg.projectToPixel(view.viewProj, [0.0 + sphereRadius, 0.55, 0.65], width, height);
+      const project = (point) => dbg.projectToPixel(view.viewProj, point, width, height);
+      const center = project([0.0, 0.55, 0.65]);
+      const edge = project([0.3, 0.55, 0.65]);
       const reach = Math.max(24, Math.abs(edge.x - center.x) * 1.6);
-      report.viewer = viewerVerdict({ lit, noDynamic }, center.w > 0 ? { x: center.x, y: center.y, reach } : null);
+      const samples = {
+        leftWall: project([-1.99, 2.2, 1.0]),
+        rightWall: project([1.99, 2.2, 0.0]),
+        ceiling: project([0, 2.99, 1.5]),
+        floor: project([0, 0.01, -1.0]),
+        sphere: center.w > 0 ? { x: center.x, y: center.y, w: center.w, reach } : null,
+      };
+      report.viewer = viewerVerdict({ lit, noDynamic }, samples);
       report.viewer.spherePixels = center.w > 0 ? { x: round(center.x, 1), y: round(center.y, 1), reach: round(reach, 1) } : null;
       // The albedo view must differ from the lit one (the lightmap is applied).
       let albedoDiff = 0;
@@ -267,6 +315,22 @@
       if (albedoDiff < 500) {
         report.viewer.ok = false;
         report.viewer.fail.push(`only ${albedoDiff} pixels differ between the lit and the unlit view — the lightmap changes nothing`);
+      }
+    }
+
+    // The viewer's own image, PNG-encoded: a real screenshot of the *bake*
+    // (a WebGPU canvas photographs white on the verification box, §7), which
+    // the verify script can save with --view.
+    if (typeof document !== 'undefined' && lit !== null) {
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = lit.width;
+        canvas.height = lit.height;
+        const context = canvas.getContext('2d');
+        context.putImageData(new ImageData(new Uint8ClampedArray(lit.pixels), lit.width, lit.height), 0, 0);
+        report.view = { width: lit.width, height: lit.height, png: canvas.toDataURL('image/png') };
+      } catch (error) {
+        report.view = { error: String(error) };
       }
     }
 
