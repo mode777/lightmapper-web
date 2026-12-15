@@ -45,7 +45,7 @@
  */
 
 import { BakeScene, flatFaceNormal, type MeshInput } from '@lightmapper/core';
-import { unwrapForLightmap } from '@lightmapper/unwrap';
+import { unwrapForLightmap, type LightmapUnwrapped, type LightmapUnwrapInput } from '@lightmapper/unwrap';
 import {
   GltfError,
   accessorComponents,
@@ -94,6 +94,11 @@ export interface GltfImportOptions {
   loadUri?: (uri: string) => Promise<Uint8Array>;
   /** Probe placement for the resulting scene (Godot `GenerateProbes`). Default 'disabled' — Godot's 8 endpoint probes. */
   generateProbes?: import('@lightmapper/core').GenerateProbesMode;
+  /**
+   * Host the xatlas unwrap somewhere else (a worker: `new UnwrapWorker()
+   * .unwrapForLightmap`). Default: `unwrapForLightmap` in-process.
+   */
+  unwrapForLightmap?: (input: LightmapUnwrapInput) => Promise<LightmapUnwrapped>;
 }
 
 export interface GltfImport {
@@ -338,6 +343,10 @@ export async function loadGltf(data: ArrayBuffer | Uint8Array | string, options:
     }
     let outPositions: Float32Array;
     let outNormals: Float32Array;
+    // An exactly-identity world transform copies nothing: `xform` would add
+    // +0 to every component, which only matters for signed zeros — and it
+    // keeps an export/import round trip bit-exact.
+    const identityWorld = world.every((value, i) => value === IDENTITY[i]!);
     let outUv: Float32Array | undefined = cornerUv;
     let outUv2: Float32Array | undefined = cornerUv2;
     let lightmapSizeHint: [number, number] | undefined;
@@ -347,7 +356,7 @@ export async function loadGltf(data: ArrayBuffer | Uint8Array | string, options:
     if (wantUnwrap) {
       // Godot's lightmap_unwrap_cached: local vertices, the node's scale for
       // the chart density, output rebuilt in the mesh's own space.
-      const unwrapped = await unwrapForLightmap({
+      const unwrapped = await (options.unwrapForLightmap ?? unwrapForLightmap)({
         positions,
         normals,
         indices: indicesOut,
@@ -363,24 +372,34 @@ export async function loadGltf(data: ArrayBuffer | Uint8Array | string, options:
         if (cornerUv !== undefined) outUv!.set(cornerUv.subarray(src * 2, src * 2 + 2), c * 2);
       }
       // Transform to world space, as LightmapGI::_bake does.
-      for (let c = 0; c < corners; c++) {
-        const p = transformPoint(world, unwrapped.positions[c * 3]!, unwrapped.positions[c * 3 + 1]!, unwrapped.positions[c * 3 + 2]!);
-        outPositions.set(p, c * 3);
-        const n = transformNormal(world, unwrapped.normals[c * 3]!, unwrapped.normals[c * 3 + 1]!, unwrapped.normals[c * 3 + 2]!);
-        outNormals.set(n, c * 3);
+      if (identityWorld) {
+        outPositions = unwrapped.positions;
+        outNormals = unwrapped.normals;
+      } else {
+        for (let c = 0; c < corners; c++) {
+          const p = transformPoint(world, unwrapped.positions[c * 3]!, unwrapped.positions[c * 3 + 1]!, unwrapped.positions[c * 3 + 2]!);
+          outPositions.set(p, c * 3);
+          const n = transformNormal(world, unwrapped.normals[c * 3]!, unwrapped.normals[c * 3 + 1]!, unwrapped.normals[c * 3 + 2]!);
+          outNormals.set(n, c * 3);
+        }
       }
       outUv2 = unwrapped.uv2;
       indicesOut = undefined;
       lightmapSizeHint = unwrapped.sizeHint;
     } else {
-      const corners = positions.length / 3;
-      outPositions = new Float32Array(corners * 3);
-      outNormals = new Float32Array(corners * 3);
-      for (let c = 0; c < corners; c++) {
-        const p = transformPoint(world, positions[c * 3]!, positions[c * 3 + 1]!, positions[c * 3 + 2]!);
-        outPositions.set(p, c * 3);
-        const n = transformNormal(world, normals[c * 3]!, normals[c * 3 + 1]!, normals[c * 3 + 2]!);
-        outNormals.set(n, c * 3);
+      if (identityWorld) {
+        outPositions = positions;
+        outNormals = normals;
+      } else {
+        const corners = positions.length / 3;
+        outPositions = new Float32Array(corners * 3);
+        outNormals = new Float32Array(corners * 3);
+        for (let c = 0; c < corners; c++) {
+          const p = transformPoint(world, positions[c * 3]!, positions[c * 3 + 1]!, positions[c * 3 + 2]!);
+          outPositions.set(p, c * 3);
+          const n = transformNormal(world, normals[c * 3]!, normals[c * 3 + 1]!, normals[c * 3 + 2]!);
+          outNormals.set(n, c * 3);
+        }
       }
       outUv = cornerUv;
       outUv2 = cornerUv2;

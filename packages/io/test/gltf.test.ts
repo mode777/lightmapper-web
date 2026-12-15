@@ -509,3 +509,29 @@ function base64(bytes: Uint8Array): string {
   for (const b of bytes) binary += String.fromCharCode(b);
   return btoa(binary);
 }
+
+describe('loadGltf — the unwrap hook', () => {
+  it('routes the xatlas unwrap through a supplied host (a worker, in the browser)', async () => {
+    const b = newBuilder();
+    addQuad(b);
+    addNode(b, { mesh: 0 });
+    const calls: number[] = [];
+    const result = await loadGltf(toGlb(b), {
+      unwrapForLightmap: async (input) => {
+        calls.push(input.positions.length);
+        // Stand in for the real unwrap: a degenerate but valid result.
+        return {
+          positions: new Float32Array(input.positions),
+          normals: new Float32Array(input.normals),
+          uv2: new Float32Array((input.positions.length / 3) * 2),
+          sourceVertex: new Uint32Array(input.positions.length / 3).map((_, i) => Math.floor(i / 3) * 3 + (i % 3)),
+          triangleCount: input.positions.length / 9,
+          sizeHint: [16, 16],
+          droppedTriangles: 0,
+        };
+      },
+    });
+    expect(calls).toHaveLength(1);
+    expect(result.scene.meshes[0]!.lightmapSizeHint).toEqual([16, 16]);
+  });
+});

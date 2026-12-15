@@ -27,6 +27,15 @@ SwiftShader WebGPU via CDP, triggers a milestone stage through the demo's
                           whole fixture: the lit set after the dilate,
                           predicted exactly for every texel
                           (tools/selfcheck/m5-finishing-passes.js).
+  --stage m6             The working demo: the M6 card's own bake (stages
+                          and timings), its result viewer's pixels (the red
+                          and green walls where they belong, a lit ceiling,
+                          the dynamic sphere lit by the probes), and the
+                          glTF round trip on the deployed build — the same
+                          Cornell box through @lightmapper/io produces
+                          byte-identical acceleration buffers, and the
+                          unwrapped variant runs xatlas in the page's
+                          worker (tools/selfcheck/m6-demo.js).
 
 Why this exists: the project has no GPU in CI (ADR-0011) and WebGPU
 validation errors never throw — invalid pipelines silently produce empty
@@ -39,6 +48,7 @@ Usage (from the repo root, after `npm run build:demo`):
     python3 tools/verify-demo-remote.py --url https://mode777.github.io/lightmapper-web/
     python3 tools/verify-demo-remote.py --stage m4 --scenes-only
     python3 tools/verify-demo-remote.py --stage m5 --scenes-only
+    python3 tools/verify-demo-remote.py --stage m6
 
 The `--url` form skips the upload and checks the *deployed* site instead of a
 local build (run it after the Pages deploy goes green). M3 takes a few minutes
@@ -94,13 +104,19 @@ FLAGS = [
 # M5 is M4's bake plus the finishing passes on top (the denoiser over every
 # lit texel of the fixture), with the demo's defaults for the rest: denoiser
 # on, the seamed platform in the scene.
+# M6 runs the demo card itself: low quality, one bounce, a 512² atlas (the
+# fixture's meshes need 512² slices anyway: a 256² wall plus padding); the
+# card's viewer then renders its frames and the check compares the glTF
+# round trip on the page's own loader/exporter (about a quarter of an hour
+# on the box, the bake included).
 STAGE_QUERY = {
     "m2": "autorun",
     "m3": "autorun=m3&quality=low",
     "m4": "autorun=m4&quality=low&bounces=1",
     "m5": "autorun=m5&quality=low&bounces=1",
+    "m6": "autorun=m6&quality=low&bounces=1&atlas=512&denoise=1&scene=procedural",
 }
-STAGE_DEADLINE = {"m2": 240, "m3": 1800, "m4": 2700, "m5": 4800}
+STAGE_DEADLINE = {"m2": 240, "m3": 1800, "m4": 2700, "m5": 4800, "m6": 3600}
 
 
 def poll_js(stage: str) -> str:
@@ -316,6 +332,7 @@ SELFCHECK_FILES = {
     "m3": Path(__file__).parent / "selfcheck" / "m3-direct-light.js",
     "m4": Path(__file__).parent / "selfcheck" / "m4-indirect-light.js",
     "m5": Path(__file__).parent / "selfcheck" / "m5-finishing-passes.js",
+    "m6": Path(__file__).parent / "selfcheck" / "m6-demo.js",
 }
 SELFCHECK_TEXT = {stage: path.read_text(encoding="utf-8") for stage, path in SELFCHECK_FILES.items()}
 M3_SELFCHECK_JS = SELFCHECK_TEXT["m3"]
@@ -1032,6 +1049,85 @@ def check_m5(selfcheck: dict, scenes_only: bool = False) -> bool:
     return ok
 
 
+def check_m6(selfcheck: dict) -> bool:
+    """M6 criteria; prints one line per check. Returns False on any failure."""
+    ok = True
+    if "error" in selfcheck or not selfcheck:
+        print("self-check:", str(selfcheck)[:800] or "missing")
+        return False
+
+    def fail(reason: str) -> None:
+        nonlocal ok
+        ok = False
+        print(f"    ✗ {reason}")
+
+    for message in selfcheck.get("gpuErrors") or []:
+        fail(f"uncaptured GPU error during the viewer frames or the round trip: {message}")
+    if "gpuErrors" not in selfcheck:
+        fail("the page exposed no GPU error listener (demo build without __lightmapperDebug.getDevice)")
+
+    page = selfcheck.get("page") or {}
+    if "atlas" not in page:
+        print(f"  page: {page or 'missing'}")
+        fail("the M6 card did not bake")
+    else:
+        print(f"  page: {page.get('label')} — atlas {page['atlas'][0]}×{page['atlas'][1]} × {page['slices']} slice(s), "
+              f"{page['rayCount']} rays/texel, {page['probeCount']} probes × {page['probeRayCount']} rays, "
+              f"{page.get('totalSeconds')} s; warnings {page.get('warnings')}")
+        if min(page["atlas"]) < 128 or page["slices"] < 1:
+            fail(f"atlas {page['atlas']} × {page['slices']} slice(s)")
+        if page["rayCount"] < 32:
+            fail(f"ray count {page['rayCount']} is below the low preset")
+        if page["probeCount"] < 100:
+            fail(f"only {page['probeCount']} light probes")
+        if not (page.get("totalSeconds") or 0) > 0:
+            fail("no total bake time recorded")
+
+    timings = selfcheck.get("timings") or {}
+    if "rows" in timings:
+        print("  stages:")
+        for row in timings["rows"]:
+            print(f"    {row['stage']}: {row['seconds']} s")
+    if not timings.get("ok"):
+        fail("the stage timings do not cover the pipeline: " + "; ".join(timings.get("fail") or ["missing"]))
+
+    viewer = selfcheck.get("viewer") or {}
+    if "meanLuminance" not in viewer:
+        print(f"  viewer: {viewer or 'missing'}")
+        fail("no viewer frames")
+    else:
+        print(f"  viewer: mean luminance {viewer['meanLuminance']}/255, left r/g {viewer.get('leftRatio')} "
+              f"against right {viewer.get('rightRatio')}, ceiling {viewer.get('topLuminance')} against floor "
+              f"{viewer.get('bottomLuminance')}, sphere at {viewer.get('spherePixels')} changed "
+              f"{viewer.get('changed')} px ({viewer.get('changedNearSphere')} near it, mean "
+              f"{viewer.get('changedLuminance')}/255), lit vs albedo {viewer.get('albedoDiff')} px")
+        if not viewer.get("ok"):
+            fail("the viewer's image: " + "; ".join(viewer.get("fail") or []))
+        if "albedoDiff" not in viewer:
+            fail("the albedo view was not compared")
+
+    trip = selfcheck.get("roundTrip") or {}
+    if "fixture" not in trip:
+        print(f"  round trip: {trip or 'missing'}")
+        fail("no glTF round trip")
+    else:
+        print(f"  glTF round trip: fixture {trip['fixture']['layout']} {trip['fixture']['triangles']} tris "
+              f"[{trip['fixture']['hashes']}]")
+        print(f"                  glTF TEXCOORD_1 {trip['gltfUv2']['layout']} {trip['gltfUv2']['triangles']} tris "
+              f"[{trip['gltfUv2']['hashes']}], identical {trip.get('uv2Identical')}")
+        print(f"                  unwrapped on load: {trip['unwrapped']['layout']} {trip['unwrapped']['triangles']} tris, "
+              f"uv2 in 0–1 {trip['unwrapped']['uv2']}, {trip['unwrapped']['unwrapMs']} ms")
+        if not trip.get("uv2Identical"):
+            fail("the GLB round trip does not reproduce the fixture's acceleration structure")
+        if not trip.get("unwrapPlots"):
+            fail("the unwrapped scene plots no triangle")
+        if not (trip.get("unwrapped") or {}).get("uv2"):
+            fail("the unwrapped scene has no valid UV2")
+        if not trip.get("unwrapped", {}).get("meshes"):
+            fail("the unwrapped scene has no meshes")
+    return ok
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--stage", choices=sorted(STAGE_QUERY), default="m2",
@@ -1130,6 +1226,10 @@ def main():
 
     if scenes_only:
         status = "(skipped: --scenes-only)"
+    elif stage == "m6":
+        # The M6 card's status is its own ("Baked in X s."), and its outputs
+        # are captions under the viewer rather than the older cards' headings.
+        ok = "aked" in status
     else:
         ok = "baked" in status and bool(state.get("headings"))
         slice_headings = [h for h in state.get("headings") or [] if h.startswith("Atlas slice")]
@@ -1143,7 +1243,7 @@ def main():
                     coverage = 0.0
             if coverage <= 0.0:
                 ok = False
-        if not slice_headings:
+        if not slice_headings and stage != "m6":
             ok = False
         if not ok:
             sys.exit("FAIL: no geometry in the baked atlases (see status above)")
@@ -1175,7 +1275,7 @@ def main():
               "of the SH lightmaps, zero bounces, and the SH probes: constant panorama, emissive cube, a "
               "single face, the bounce chain for 0–3 bounces, a transparent shell, a probe behind a wall "
               "(the ray-bias cone, and exactly black beyond it) and a probe over a coplanar face)")
-    else:
+    elif stage == "m5":
         if not check_m5(selfcheck, scenes_only):
             sys.exit("FAIL: a finishing pass deviates from the model of its kernel")
         print("PASS: the finishing passes equal the model of their kernels on 12 micro-scene checks: the "
@@ -1186,6 +1286,13 @@ def main():
               + ("" if scenes_only else "; and on the fixture (low quality, one bounce, denoiser on) every "
                    "texel's coverage after the dilate is the predicted one, no NaN/Inf/negative, and the "
                    "denoiser smooths the lightmap"))
+    elif stage == "m6":
+        if not check_m6(selfcheck):
+            sys.exit("FAIL: the M6 demo's bake, viewer or glTF round trip deviates")
+        print("PASS: the M6 card baked the Cornell box and its viewer shows it lit by its own lightmap and probes: "
+              "the red wall left of the green, a lit ceiling, and a moving dynamic sphere lit by the baked probes "
+              "where it was projected. The same scene through glTF — TEXCOORD_1 or unwrapped by the page's xatlas "
+              "worker — reproduces the fixture's atlas layout and byte-identical acceleration-structure buffers.")
 
 
 if __name__ == "__main__":

@@ -11,9 +11,10 @@
       <header>
         <h1>lightmapper-web</h1>
         <p class="tagline">
-          Godot&nbsp;4&rsquo;s GPU lightmapper, ported to WebGPU. This page will host the
-          Cornell-box bake demo (roadmap milestone M6); the G-buffer, direct-light,
-          indirect-light and finishing stages below already run on your GPU.
+          Godot&nbsp;4&rsquo;s GPU lightmapper, ported to WebGPU. Pick a Cornell box below,
+          click <em>Bake</em>, and watch it light up from its own lightmap and light
+          probes — everything runs on your GPU, in this tab. The stage-by-stage
+          diagnostics follow further down the page.
         </p>
       </header>
 
@@ -141,6 +142,109 @@
         <div id="m4-output" class="stage-output"></div>
       </section>
 
+      <section id="m6-card" class="card wide">
+        <h2>Bake the Cornell box</h2>
+        <p>
+          The whole pipeline, one click: the scene is unwrapped (or its own lightmap UVs
+          are kept), the G-buffer is rasterized, direct light and path-traced bounces are
+          traced, light probes are baked, and the JNLM denoiser, dilate and seam blend
+          finish the atlas — then the result is rendered right here, the way a game would
+          consume it: static surfaces sample their finished lightmap, the moving sphere is
+          lit by the baked light probes.
+        </p>
+        <p class="hint">
+          Everything here is faithful to Godot 4&rsquo;s lightmapper, including its quirks:
+          the ceiling shows no shadow of the lamp (the lightmapper casts none on surfaces
+          facing straight down), and the dilate shifts the finished lightmap one texel
+          (docs/PORTING_PLAYBOOK.md §9.1, §9.11).
+        </p>
+        <div class="controls">
+          <label for="m6-scene"
+            >Scene
+            <select id="m6-scene">
+              <option value="procedural" selected>Cornell box (procedural)</option>
+              <option value="gltf-uv2">Cornell box as glTF (TEXCOORD_1)</option>
+              <option value="gltf-unwrap">Cornell box as glTF (unwrapped on load)</option>
+              <option value="file">Your glTF file…</option>
+            </select></label
+          >
+          <label for="m6-file" class="file-label"
+            >…or load <input id="m6-file" type="file" accept=".glb,.gltf,model/gltf-binary,model/gltf+json" multiple /></label
+          >
+        </div>
+        <div class="controls">
+          <label for="m6-quality"
+            >Quality
+            <select id="m6-quality">
+              <option value="low" selected>Low — 32 rays</option>
+              <option value="medium">Medium — 128 rays</option>
+              <option value="high">High — 512 rays</option>
+              <option value="ultra">Ultra — 2048 rays</option>
+            </select></label
+          >
+          <label for="m6-bounces"
+            >Bounces <input id="m6-bounces" type="range" min="0" max="16" step="1" value="2" />
+            <output id="m6-bounces-out">2</output></label
+          >
+          <label for="m6-atlas"
+            >Atlas
+            <select id="m6-atlas">
+              <option value="512">512</option>
+              <option value="1024" selected>1024</option>
+              <option value="2048">2048</option>
+            </select></label
+          >
+          <label for="m6-bias"
+            >Ray bias <input id="m6-bias" type="range" min="0.001" max="0.1" step="0.001" value="0.01" />
+            <output id="m6-bias-out">0.010</output></label
+          >
+          <label for="m6-denoise"><input id="m6-denoise" type="checkbox" checked /> Denoise (JNLM)</label>
+          <button id="run-m6" class="stage-button" disabled>Bake</button>
+          <button id="cancel-m6" class="stage-button secondary" disabled>Cancel</button>
+        </div>
+        <div class="progress-row">
+          <progress id="m6-progress" max="1" value="0"></progress>
+          <span id="m6-status" class="stage-status">Waiting for the capability probe…</span>
+        </div>
+        <div id="m6-timings" class="timings-host"></div>
+
+        <div class="viewer-wrap">
+          <canvas id="m6-canvas" width="960" height="540"></canvas>
+          <p class="hint viewer-hint">
+            Drag to orbit, wheel to zoom, double-click to reset. The sphere is a dynamic
+            object: it is not in the lightmap, and gets its light from the probes.
+          </p>
+        </div>
+        <div class="controls">
+          <label for="m6-view-mode"
+            >View
+            <select id="m6-view-mode">
+              <option value="lit" selected>Lightmap + probes</option>
+              <option value="static">Lightmap only (static surfaces)</option>
+              <option value="probes">Probes only (the sphere)</option>
+              <option value="albedo">Albedo (unlit)</option>
+            </select></label
+          >
+          <label for="m6-exposure"
+            >Exposure <input id="m6-exposure" type="range" min="0.1" max="16" step="0.1" value="4" />
+            <output id="m6-exposure-out">4.0</output></label
+          >
+          <label for="m6-animate"><input id="m6-animate" type="checkbox" checked /> Animate the sphere</label>
+          <label for="m6-show-probes"><input id="m6-show-probes" type="checkbox" /> Show light probes</label>
+        </div>
+        <details class="outputs">
+          <summary>Downloads &amp; the finished lightmap</summary>
+          <div id="m6-output" class="stage-output"></div>
+        </details>
+      </section>
+
+      <h2 class="section-title">Stage diagnostics</h2>
+      <p class="hint section-hint">
+        The milestones below run one part of the pipeline at a time on the same fixture, to
+        look at what each stage produced: the G-buffer atlases (M2), the direct lightmap
+        (M3), bounces and probes (M4), and the finishing passes side by side (M5).
+      </p>
+
       <section class="card">
         <h2>M5 — Finishing passes: denoise, dilate, seam blend</h2>
         <p>
@@ -219,7 +323,7 @@
           <li data-state="done"><b>M3 — Direct light</b> primary kernel, soft shadows, transparency</li>
           <li data-state="done"><b>M4 — Indirect + probes</b> bounce kernel, path tracing, SH light probes</li>
           <li data-state="done"><b>M5 — Finishing</b> JNLM denoise, seam blending, dilate, shadowmask</li>
-          <li data-state="todo"><b>M6 — Demo</b> full Cornell-box bake in this page</li>
+          <li data-state="done"><b>M6 — Demo</b> the Cornell-box bake, glTF scenes, the lightmapped viewer</li>
         </ul>
         <p class="hint">Details: <a href="https://github.com/mode777/lightmapper-web/blob/main/docs/ROADMAP.md">docs/ROADMAP.md</a></p>
       </section>

@@ -261,3 +261,121 @@ a {
   font-size: 0.78rem;
   color: var(--muted);
 }
+
+/* M6 — the bake card and the viewer */
+
+main {
+  max-width: 1080px;
+}
+
+.card:not(.wide) {
+  max-width: 760px;
+  margin-left: auto;
+  margin-right: auto;
+}
+
+.card.wide {
+  padding: 1.25rem 1.4rem;
+}
+
+.section-title {
+  max-width: 760px;
+  margin: 2.5rem auto 0.5rem;
+  font-size: 1.15rem;
+  color: var(--accent);
+}
+
+.section-hint {
+  max-width: 760px;
+  margin: 0 auto 1rem;
+}
+
+.file-label {
+  cursor: pointer;
+}
+
+.file-label input[type='file'] {
+  color: var(--muted);
+  font-size: 0.82rem;
+  max-width: 18rem;
+}
+
+.progress-row {
+  display: flex;
+  align-items: center;
+  gap: 0.8rem;
+  margin: 0.5rem 0 0.75rem;
+}
+
+#m6-progress {
+  flex: 0 0 240px;
+  height: 0.7rem;
+  accent-color: var(--accent);
+}
+
+#m6-status {
+  margin: 0;
+  flex: 1 1 16rem;
+}
+
+.timings-host {
+  font-size: 0.85rem;
+}
+
+.timings {
+  border-collapse: collapse;
+  margin: 0.25rem 0 0.75rem;
+  min-width: 18rem;
+}
+
+.timings td {
+  padding: 0.12rem 0.9rem 0.12rem 0;
+  border-bottom: 1px solid #262e38;
+}
+
+.timings td:last-child {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
+.timings tr.total td {
+  color: var(--text);
+  font-weight: 600;
+  border-bottom: none;
+}
+
+.viewer-wrap {
+  margin: 0.5rem 0 0.75rem;
+}
+
+#m6-canvas {
+  width: 100%;
+  max-width: 100%;
+  aspect-ratio: 16 / 9;
+  height: auto;
+  display: block;
+  border: 1px solid #2a323d;
+  border-radius: 8px;
+  background: #07090c;
+  cursor: grab;
+  touch-action: none;
+}
+
+#m6-canvas:active {
+  cursor: grabbing;
+}
+
+.viewer-hint {
+  margin-top: 0.4rem;
+}
+
+.outputs summary {
+  cursor: pointer;
+  color: var(--muted);
+  margin: 0.5rem 0;
+}
+
+.outputs[open] summary {
+  margin-bottom: 0.75rem;
+}

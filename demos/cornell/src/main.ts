@@ -50,6 +50,12 @@ import {
   type Rgba8Image,
 } from '@lightmapper/core';
 import { finishingScene, fixtureScene } from './fixture.js';
+import { m6 } from './m6.js';
+import { sceneToGlb, copyLights } from './gltf-export.js';
+import { loadGltf } from '@lightmapper/io';
+import { createAccelerationStructures, blitMeshesIntoAtlas } from '@lightmapper/core';
+import { DEFAULT_ORBIT, orbitView, projectToPixel } from './viewer/math.js';
+import { addDownloadRow, addSliceView, downloadBlob, fmtBytes, setText } from './ui.js';
 import { PROBE_DIRECTIONS, drawProbeLayer, groupProbesByY, probeAt, probeRadiance, type ProbeDirectionKey } from './probes.js';
 
 let webgpuDevice: GPUDevice | null = null;
@@ -72,6 +78,18 @@ let webgpuDevice: GPUDevice | null = null;
     bakeGBuffer(scene, { device: webgpuDevice ?? undefined, ...options }),
   bakeLightmap: (scene: BakeScene, options: Omit<BakeLightmapOptions, 'device'> = {}) =>
     bakeLightmap(scene, { device: webgpuDevice ?? undefined, ...options }),
+  /** The M6 card: its bake, its scene, its viewer (the demo's own entry points). */
+  m6,
+  /** glTF in and out, for the round-trip check. */
+  loadGltf,
+  sceneToGlb,
+  copyLights,
+  fixtureScene,
+  blitMeshesIntoAtlas,
+  createAccelerationStructures,
+  orbitView,
+  projectToPixel,
+  DEFAULT_ORBIT,
 };
 
 const ERROR_MESSAGES: Record<string, string> = {
@@ -87,17 +105,6 @@ const ERROR_MESSAGES: Record<string, string> = {
   deviceLost: 'The GPU device was lost during the bake.',
   aborted: 'Bake cancelled.',
 };
-
-function setText(id: string, html: string): void {
-  const el = document.getElementById(id);
-  if (el) el.innerHTML = html;
-}
-
-function fmtBytes(n: number): string {
-  if (n % (1024 * 1024) === 0) return `${n / (1024 * 1024)} MiB`;
-  if (n % 1024 === 0) return `${n / 1024} KiB`;
-  return `${n} B`;
-}
 
 interface ProbeRow {
   name: string;
@@ -121,6 +128,7 @@ async function runProbe(): Promise<void> {
        <code>chrome://flags/#enable-unsafe-webgpu</code>. Headless/CI recipes are documented in
        docs/ROADMAP.md §Verification.</p>`,
     );
+    setText('m6-status', '<span class="status-err">The bake needs WebGPU: this browser does not have it (see above).</span>');
     return;
   }
 
@@ -135,6 +143,7 @@ async function runProbe(): Promise<void> {
       'probe',
       `<p><span class="status-warn">WebGPU exists but no adapter was returned</span> (possible on GPU-less machines or blocklisted drivers).</p>`,
     );
+    setText('m6-status', '<span class="status-err">No WebGPU adapter: the bake cannot run on this machine.</span>');
     return;
   }
 
@@ -146,12 +155,14 @@ async function runProbe(): Promise<void> {
   }
   if (!device) {
     setText('probe', `<p><span class="status-err">Adapter found but device creation failed.</span></p>`);
+    setText('m6-status', '<span class="status-err">The GPU device could not be created: the bake cannot run.</span>');
     return;
   }
   webgpuDevice = device;
   for (const id of ['run-m2', 'run-m3', 'run-m4', 'run-m5']) {
     document.getElementById(id)?.removeAttribute('disabled');
   }
+  m6.attach(device);
   setText('m2-status', 'Ready — click Run M2 stage.');
   setText('m3-status', 'Ready — click Run M3 stage.');
   setText('m4-status', 'Ready — click Run M4 stage.');
@@ -213,55 +224,6 @@ function unoccludedMask(unocclude: Float32Array): number {
     if (unocclude[i] > 0.5) masked++;
   }
   return unocclude.length > 0 ? masked / (unocclude.length / 4) : 0;
-}
-
-function addSliceView(
-  container: HTMLElement,
-  title: string,
-  image: { width: number; height: number; data: Uint8Array<ArrayBuffer> },
-): void {
-  const block = document.createElement('div');
-  block.className = 'slice-view';
-  const label = document.createElement('p');
-  label.textContent = title;
-  const canvas = document.createElement('canvas');
-  canvas.width = 320;
-  canvas.height = 320;
-  const ctx = canvas.getContext('2d');
-  if (ctx) drawRgba8ToCanvas(ctx, image);
-  block.append(label, canvas);
-  container.append(block);
-}
-
-/** A row of small download buttons under a slice's views. */
-function addDownloadRow(container: HTMLElement, actions: Array<{ label: string; save: () => Promise<void> }>): void {
-  const row = document.createElement('div');
-  row.className = 'download-row';
-  for (const { label, save } of actions) {
-    const button = document.createElement('button');
-    button.className = 'stage-button secondary small';
-    button.textContent = label;
-    button.addEventListener('click', () => {
-      button.setAttribute('disabled', 'true');
-      void save()
-        .catch((error: unknown) => {
-          console.error('download failed', error);
-        })
-        .finally(() => button.removeAttribute('disabled'));
-    });
-    row.append(button);
-  }
-  container.append(row);
-}
-
-/** Offer a blob to the browser as a download. */
-function downloadBlob(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = filename;
-  anchor.click();
-  setTimeout(() => URL.revokeObjectURL(url), 30_000);
 }
 
 interface StageUi {
@@ -930,16 +892,18 @@ function renderM4Coalesced(): void {
 /**
  * Headless verification hook (tools/verify-demo-remote.py): `?autorun`
  * runs the M2 stage, `?autorun=m3` the M3 stage, `?autorun=m4` the M4
- * stage, `?autorun=m5` the M5 stage, as soon as the capability probe has a
- * device (software-WebGPU verification box). `quality=low|…` picks the
- * ray-count preset and `bounces=N` the bounce count; the M5 checkboxes
- * follow `denoise=0|1`, `seams=0|1`, `shadowmask=0|1` and `debug=0|1`.
+ * stage, `?autorun=m5` the M5 stage and `?autorun=m6` the M6 bake card, as
+ * soon as the capability probe has a device (software-WebGPU verification
+ * box). `quality=low|…` picks the ray-count preset and `bounces=N` the
+ * bounce count; the M5 checkboxes follow `denoise=0|1`, `seams=0|1`,
+ * `shadowmask=0|1` and `debug=0|1`; `scene=procedural|gltf-uv2|gltf-unwrap`
+ * picks the M6 scene.
  */
-function autorunStage(): 'm2' | 'm3' | 'm4' | 'm5' | null {
+function autorunStage(): 'm2' | 'm3' | 'm4' | 'm5' | 'm6' | null {
   if (typeof location === 'undefined') return null;
   const match = /[?&]autorun(?:=([^&]*))?/.exec(location.search);
   if (match === null) return null;
-  return match[1] === 'm3' ? 'm3' : match[1] === 'm4' ? 'm4' : match[1] === 'm5' ? 'm5' : 'm2';
+  return match[1] === 'm3' ? 'm3' : match[1] === 'm4' ? 'm4' : match[1] === 'm5' ? 'm5' : match[1] === 'm6' ? 'm6' : 'm2';
 }
 
 function wireAutorun(): void {
@@ -966,7 +930,25 @@ function wireAutorun(): void {
       if (box && value !== null) box.checked = value === '1';
     }
   }
-  const run = stage === 'm2' ? runM2Stage : stage === 'm3' ? runM3Stage : stage === 'm4' ? runM4Stage : runM5Stage;
+  if (stage === 'm6') {
+    const setSelect = (id: string, value: string | null, allowed: readonly string[]): void => {
+      if (value === null || !allowed.includes(value)) return;
+      const select = document.getElementById(id) as HTMLSelectElement | null;
+      if (select !== null) select.value = value;
+    };
+    setSelect('m6-scene', params.get('scene'), ['procedural', 'gltf-uv2', 'gltf-unwrap']);
+    setSelect('m6-atlas', params.get('atlas'), ['512', '1024', '2048']);
+    const bounces = document.getElementById('m6-bounces') as HTMLInputElement | null;
+    const bouncesOut = document.getElementById('m6-bounces-out');
+    if (bounces !== null && bouncesOut !== null && params.get('bounces') !== null) {
+      bounces.value = params.get('bounces')!;
+      bouncesOut.textContent = bounces.value;
+    }
+    const denoise = document.getElementById('m6-denoise') as HTMLInputElement | null;
+    if (denoise !== null && params.get('denoise') !== null) denoise.checked = params.get('denoise') === '1';
+  }
+  const run =
+    stage === 'm2' ? runM2Stage : stage === 'm3' ? runM3Stage : stage === 'm4' ? runM4Stage : stage === 'm5' ? runM5Stage : () => m6.run();
   const tryRun = (attempt: number): void => {
     if (webgpuDevice !== null) {
       void run();
