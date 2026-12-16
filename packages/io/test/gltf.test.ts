@@ -15,7 +15,7 @@ import {
   transformPoint,
   trs,
   type GltfDocument,
-} from '../src/index.js';
+} from './internal.js';
 
 /* ------------------------------------------------------------------ */
 /* A tiny GLB writer for test documents                                  */

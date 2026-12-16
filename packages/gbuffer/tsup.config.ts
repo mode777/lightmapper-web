@@ -4,5 +4,5 @@ import { packageConfig } from '../../tsup.shared.js';
 export default packageConfig({
   entry: ["src/index.ts"],
   bundle: [],
-  external: ["@lightmapper/core"],
+  external: [],
 });

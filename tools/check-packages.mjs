@@ -77,7 +77,7 @@ await check('@lightmapper/unwrap: the importer path and its worker are built', (
   assert.ok(existsSync(url('packages/unwrap/dist/worker.js')), 'dist/worker.js is missing');
 });
 
-await await check('@lightmapper/io: loads a glTF document through the built packages', async () => {
+await check('@lightmapper/io: loads a glTF document through the built packages', async () => {
   const positions = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
   const bytes = Buffer.from(positions.buffer).toString('base64');
   const document = {

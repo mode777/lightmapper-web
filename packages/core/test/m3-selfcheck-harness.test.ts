@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import selfCheckSource from '../../../tools/selfcheck/m3-direct-light.js?raw';
-import { BakeScene, blitMeshesIntoAtlas, f16ToF32 } from '../src/index.js';
+import { BakeScene, blitMeshesIntoAtlas, f16ToF32 } from './internal.js';
 
 /**
  * `tools/selfcheck/m3-direct-light.js` is the analytic self-check that

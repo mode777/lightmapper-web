@@ -35,7 +35,7 @@ import {
   type GpuBake,
   type GpuBakeParameters,
   type GpuParams,
-} from '../src/index.js';
+} from './internal.js';
 import { GpuResourceRegistry } from '../src/driver/registry.js';
 import type { AccelStructures } from '../src/accel/accel.js';
 import {

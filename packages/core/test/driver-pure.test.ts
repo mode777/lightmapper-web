@@ -13,7 +13,7 @@ import {
   cullModeValue,
   envTransform12,
   lightmapImageSize,
-} from '../src/index.js';
+} from './internal.js';
 import { GpuResourceRegistry } from '../src/driver/registry.js';
 import { ParamsRing } from '../src/driver/params-ring.js';
 import { align256 } from '../src/driver/readback.js';

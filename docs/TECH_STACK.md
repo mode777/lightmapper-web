@@ -1,6 +1,6 @@
 # Tech stack
 
-*Last updated: 2026-12-15 (M6).*
+*Last updated: 2026-12-15 (M7).*
 
 ## Chosen stack
 
@@ -14,12 +14,14 @@
 | Unit tests | **Vitest** | M0 |
 | Types for WebGPU | `@webgpu/types` | M0 |
 | Shader validation (no GPU) | **naga** via `tools/wgsl-check` (Rust, CI-only locally optional) | M0 |
-| UV unwrapping | **watlas** (xatlas compiled to wasm, near-native API, MIT) | M1 |
+| UV unwrapping | **xatlas-wasm** (upstream xatlas compiled to wasm, MIT; ADR-0002 note) | M1 |
 | Demo hosting / visual verification | **GitHub Pages** via Actions | M0 |
 | Package builds (publish) | **tsup** (ESM + d.ts, one bundle per entry, workers beside the entry) | M6 |
-| glTF input | hand-written glTF 2.0 reader in `@lightmapper/io` (no runtime dependency) | M6 |
+| glTF & HDRI input | hand-written glTF 2.0 reader + Radiance `.hdr` (RGBE) decoder `parseRadianceHdr` in `@lightmapper/io` (no runtime dependency) | M6 / showcase |
 | Demo viewer | a small WebGPU consumer in `demos/cornell/src/viewer` (not a package, ADR-0024) | M6 |
-| CI | GitHub Actions (`ci.yml`, `deploy-demo.yml`) | M0 |
+| Package validation | `publint`, `@arethetypeswrong/cli`, tarball consumer smoke test (Node + tsc + Vite) | M7 |
+| API docs | TypeDoc (`npm run docs:api`) | M7 |
+| CI / release | GitHub Actions (`ci.yml`, `deploy-demo.yml`, `publish.yml`) | M0 / M7 |
 
 ## Rationale (and alternatives rejected)
 
@@ -53,13 +55,13 @@ bit-exact tracking of upstream becomes the dominant need.
   storage images and storage buffers.
 - WebGL2 fallback would mean a different algorithm; rejected (non-goal).
 
-### watlas over rolling our own xatlas build
+### xatlas-wasm (ADR-0002)
 
 - Godot's glue is 240 lines of options around **unpatched upstream xatlas**;
-  watlas wraps the same code, is MIT, maintained (gltf-transform uses it), and
-  exposes chart/pack phases separately which our UI wants.
+  the browser package consumes `xatlas-wasm` (MIT, a WebAssembly build of the
+  same upstream code) rather than `watlas`, which was evaluated first.
 - Rolling our own emscripten build adds a toolchain for zero functional gain
-  (ADR-0002).
+  (ADR-0002 and its note).
 
 ### naga for CI shader validation
 
@@ -82,13 +84,16 @@ bit-exact tracking of upstream becomes the dominant need.
   bake's capability gates (ADR-0021) turn a device below a limit into a
   sentence that names it instead of an empty lightmap.
 - Packages are **ESM-only**: one bundle per entry, `.d.ts`, workers emitted
-  beside `dist/index.js`; the exports map's `development` condition keeps
-  the monorepo on TypeScript sources, everything else resolves `dist`
-  (ADR-0023). A consumer's bundler must understand
-  `new Worker(new URL('./worker.js', import.meta.url))` (Vite, webpack 5 and
-  Rollup do; aggressive pre-bundlers may need `optimizeDeps.exclude`).
-- npm dependency ranges are kept loose within a major (`^`); `package-lock.json`
-  is committed and CI uses `npm ci`.
+  beside `dist/index.js`; published `exports` maps resolve `dist` only while
+  the monorepo resolves sources through `tsconfig` paths and Vite/Vitest
+  aliases (ADR-0025). A consumer's bundler must understand
+  `new Worker(new URL('./worker.js', import.meta.url))` and xatlas-wasm's
+  wasm asset (Vite, webpack 5 and Rollup do; aggressive pre-bundlers may need
+  `optimizeDeps.exclude`).
+- The five packages share one fixed version (0.1.0 now), internal dependency
+  ranges are `^<same version>`, and versions are bumped together with
+  `tools/version.mjs`; `package-lock.json` is committed and CI uses `npm ci`.
+  Releases are tag-driven (`v*`) with npm provenance (`docs/RELEASING.md`).
 - The Rust dependency (naga) is CI-only and does not affect npm consumers.
 
 ## Tooling matrix (per task)
@@ -98,7 +103,12 @@ bit-exact tracking of upstream becomes the dominant need.
 | Typecheck | `npm run typecheck` | local + CI |
 | Unit tests | `npm test` | local + CI |
 | Demo build | `npm run build:demo` | local + CI + Pages |
+| Package builds | `npm run build:packages` | local + CI + publish |
+| Package checks | `npm run check:packages && npm run check:packs && npm run check:consumer` | local + CI + publish |
+| Legal sync/check | `npm run sync:legal` / `npm run check:legal` | local + CI + publish |
+| API docs | `npm run docs:api` | local + CI + publish |
 | WGSL validation | `npm run check:shaders` | CI (Rust); local optional |
 | Everything | `npm run verify` | local pre-PR |
+| Release version/label | `npm run release:version -- X.Y.Z` / `npm run release:check` | maintainer / publish |
 | Demo dev server | `npm run dev -w demos/cornell` | local |
 | Visual verification | Pages deployment | humans, post-merge |

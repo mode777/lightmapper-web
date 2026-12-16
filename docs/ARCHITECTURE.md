@@ -1,6 +1,6 @@
 # Architecture
 
-*Last updated: 2026-12-15 (M6: the demo and package polish). Keep this document current with reality.*
+*Last updated: 2026-12-15 (showcase page + HDRI input, ADR-0026). Keep this document current with reality.*
 
 ## 1. Mission & non-goals
 
@@ -70,10 +70,19 @@ Godot 4.5's RD lightmapper for the features that matter on the web.
 | `@lightmapper/shaders` | WGSL kernels + shared struct declarations; consumed as source strings | M2 ✅ (dilate, raster, unocclude, common/trace includes) → M3 ✅ (primary; params + direct-light includes) → M4 ✅ (secondary, light probes, pack L1; indirect-light include) → M5 ✅ (denoise + its shadowmask twin, dilate + twin, blend-seams lines/triangles; dilate and denoise includes) |
 | `@lightmapper/unwrap` | watlas wrapper with Godot's chart/pack presets | M1 |
 | `@lightmapper/gbuffer` | Rasterizes albedo/emission-on-UV2 from glTF-ish materials (replaces Godot's `bake_render_uv2`) | M2 ✅ (minimal CPU rasterizer) |
-| `@lightmapper/io` | glTF 2.0 input: GLB/`.gltf` → `BakeScene`, with Godot's import conventions (ADR-0022) | M6 ✅ (output: rgbah arrays + PNG downloads; EXR is post-M6) |
+| `@lightmapper/io` | glTF 2.0 input (GLB/`.gltf` → `BakeScene`, ADR-0022) and Radiance `.hdr` equirect decoding (`parseRadianceHdr`, ADR-0026) | M6 ✅ / showcase ✅ (PNG preview helpers are in core; EXR is post-M6) |
 | `@lightmapper/adapters` | three.js integration helpers | post-M6 (the demo's viewer consumes the outputs directly, ADR-0024) |
+| `examples/basic` | Minimal consumer app (Vite + TS) using the built packages | M7 ✅ |
 | `tools/wgsl-check` | naga validation of all `.wgsl` (CI gate) | M0 ✅ |
-| `demos/cornell` | The GitHub Pages demo: the M6 bake card and viewer, stage diagnostics for M2–M5 | M0 (shell) ✅ → stage cards M2–M5 ✅ → M6 ✅ |
+| `demos/cornell` | The responsive GitHub Pages showcase (Cornell Box, Sponza-inspired Atrium, Suzanne HDRI Studio, glTF upload + viewer); M2–M5 stage diagnostics in a collapsed developer panel | M0 (shell) ✅ → stage cards M2–M5 ✅ → M6 ✅ → showcase ✅ (ADR-0026) |
+
+**Package dependency graph (ADR-0025):** `shaders`, `gbuffer` and `unwrap`
+are leaves (`unwrap` depends only on `xatlas-wasm`); `core` depends on
+`gbuffer` and bundles `shaders` (removed from its runtime dependencies);
+`io` depends on `core` and `unwrap`. Every package's root entry point exports
+a curated public surface; the monorepo resolves sources through `tsconfig`
+paths and Vite/Vitest aliases, while published `exports` map to built ESM +
+`.d.ts` only.
 
 ## 4. Bake pipeline (port of `LightmapperRD::bake`)
 
@@ -232,10 +241,18 @@ Stage-by-stage mapping from Godot's `lightmapper_rd.cpp` to this repo:
   the driver's dispatch loops are tested against a recording fake device that
   also applies WebGPU's pipeline-constant rule.
 - **Packages (CI):** `npm run build:packages` (tsup; ADR-0023) then
-  `tools/check-packages.mjs`, which imports every `dist` entry and checks the
-  public surface, the worker URLs and the bundled WGSL. The exports map keeps
-  a `development` condition on source, so the monorepo's tests and Vite
-  builds never need the dist.
+  `tools/check-packages.mjs` (imports every `dist` entry and checks the
+  public surface, worker URLs and bundled WGSL); `tools/check-packs.mjs`
+  (`npm pack --dry-run` contents/exports assertions, `publint --strict`,
+  `@arethetypeswrong/cli --profile esm-only`); and
+  `tools/check-consumer.mjs` (packs all tarballs, installs them into a clean
+  temp project, runs Node resolution + `tsc` with `types: []` + a Vite build
+  that must emit both workers, the `xatlas-wasm` wasm asset and bundled WGSL).
+  Public-API snapshot tests pin each package's exported symbols. The
+  monorepo's tests and Vite builds resolve source through `tsconfig` paths /
+  aliases (there is no published `development` condition, ADR-0025);
+  `check:legal` verifies the per-package LICENSE/NOTICE copies; `docs:api`
+  builds TypeDoc from the curated entry points.
 - **Golden (optional, on-GPU machines):** stage dumps compared against native
   Godot `DEBUG_TEXTURES` output — methodology in `PORTING_PLAYBOOK.md §7`.
   None has been run yet (no GPU machine so far); the demo's M5 card can load

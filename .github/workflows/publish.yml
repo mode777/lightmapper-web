@@ -1,0 +1,69 @@
+name: Publish packages
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Run all releases checks but skip `npm publish`
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  id-token: write # npm provenance attestations
+
+jobs:
+  publish:
+    name: Verify and publish @lightmapper/*
+    runs-on: ubuntu-latest
+    env:
+      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          registry-url: https://registry.npmjs.org
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check release invariants
+        run: npm run release:check
+
+      - name: Typecheck, unit tests, demo build
+        run: npm run verify
+
+      - name: Check legal files (LICENSE / NOTICE copies)
+        run: npm run check:legal
+
+      - name: Build packages
+        run: npm run build:packages
+
+      - name: Check package builds, tarballs and types
+        run: |
+          npm run check:packages
+          npm run check:packs
+
+      - name: Consumer smoke test from packed tarballs
+        run: npm run check:consumer
+
+      - name: Build example
+        run: npm run build:examples
+
+      - name: Build API docs
+        run: npm run docs:api
+
+      - name: Publish packages in dependency order
+        if: startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true
+        run: |
+          set -euo pipefail
+          for dir in packages/shaders packages/gbuffer packages/unwrap packages/core packages/io; do
+            echo "Publishing $dir"
+            (cd "$dir" && npm publish --provenance --access public)
+          done

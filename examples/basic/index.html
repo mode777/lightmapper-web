@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>lightmapper-web — minimal example</title>
+    <style>
+      body { font: 15px/1.5 system-ui, sans-serif; margin: 2rem; max-width: 52rem; }
+      canvas { max-width: 100%; border: 1px solid #ccc; image-rendering: pixelated; }
+      pre { background: #f6f6f6; padding: 0.75rem; overflow: auto; }
+    </style>
+  </head>
+  <body>
+    <h1>lightmapper-web — minimal example</h1>
+    <p>
+      Bakes a two-wall room corner built directly from <code>@lightmapper/core</code>.
+      Needs WebGPU (Chrome/Edge 113+, Safari 18+, Firefox 141+).
+    </p>
+    <button id="bake" type="button">Bake lightmap</button>
+    <p id="status">idle</p>
+    <canvas id="preview" width="32" height="32" hidden></canvas>
+    <pre id="out"></pre>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

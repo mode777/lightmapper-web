@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import selfCheckSource from '../../../tools/selfcheck/m5-finishing-passes.js?raw';
-import { BakeScene, blitMeshesIntoAtlas, createAccelerationStructures, f16ToF32, f32ToF16 } from '../src/index.js';
+import { BakeScene, blitMeshesIntoAtlas, createAccelerationStructures, f16ToF32, f32ToF16 } from './internal.js';
 
 /**
  * `tools/selfcheck/m5-finishing-passes.js` is the analytic self-check that

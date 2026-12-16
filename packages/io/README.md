@@ -1,15 +1,25 @@
 # @lightmapper/io
 
-glTF 2.0 input for the WebGPU port of Godot's lightmapper (M6): a GLB or
-`.gltf` document becomes a
-[`BakeScene`](../core), with Godot's import conventions — so a scene baked
-from glTF here bakes the way Godot's importer would hand it to its
-lightmapper.
+glTF 2.0 and HDRI input for [`@lightmapper/core`](https://www.npmjs.com/package/@lightmapper/core):
+a GLB or `.gltf` document becomes a `BakeScene` with Godot's import
+conventions, and a Radiance `.hdr` equirect panorama decodes to the linear
+float data `BakeScene.setEnvironment` takes.
+
+## Install
+
+```sh
+npm install @lightmapper/io @lightmapper/core
+```
+
+`@lightmapper/io` depends on `@lightmapper/core` and
+`@lightmapper/unwrap` (`xatlas-wasm` for generated lightmap UVs).
+
+## Quick start
 
 ```ts
 import { loadGltf } from '@lightmapper/io';
 
-const { scene, warnings, extensionsUsed } = await loadGltf(bytes, {
+const { scene, warnings, extensionsUsed } = await loadGltf(glbBytes, {
   texelSize: 0.02,          // world units per texel for generated UVs (Godot's meshes/lightmap_texel_size, 0.2)
   lightmapUv: 'auto',       // 'auto' | 'generate' | 'never'
   staticLights: true,       // Godot's importer leaves lights dynamic; bakes normally want them static
@@ -19,6 +29,33 @@ const { scene, warnings, extensionsUsed } = await loadGltf(bytes, {
   unwrapForLightmap: undefined, // e.g. new UnwrapWorker().unwrapForLightmap
 });
 ```
+
+For large scenes in a browser, host the unwrap in a worker:
+
+```ts
+import { UnwrapWorker } from '@lightmapper/unwrap';
+const unwrap = new UnwrapWorker();
+const { scene } = await loadGltf(bytes, { unwrapForLightmap: (input) => unwrap.unwrapForLightmap(input) });
+// unwrap.dispose() when done
+```
+
+## HDRI environments
+
+```ts
+import { parseRadianceHdr } from '@lightmapper/io';
+
+const bytes = new Uint8Array(await (await fetch('/studio.hdr')).arrayBuffer());
+const panorama = parseRadianceHdr(bytes);      // { width, height, data: Float32Array /* linear RGB */ }
+scene.setEnvironment({ panorama });
+```
+
+`parseRadianceHdr` reads Radiance RGBE `.hdr` files (flat, old-RLE and
+new-RLE scanlines), returning linear RGB floats with the top row at +Y — the
+mapping `BakeScene.setEnvironment` expects. Core uploads the panorama as
+`rgba16float` (or `rgba32float` with `float32-filterable`, ADR-0006) and uses
+it for bounces and light probes; environment-only lighting needs at least one
+bounce. Browser `<img>`/`createImageBitmap` cannot decode HDR, so the parser
+supplies the float form.
 
 ## What it honours
 
@@ -53,6 +90,21 @@ morph targets (the base shape bakes), `KHR_texture_transform`, and
 extensions beyond the three above are not interpreted; the loader warns
 where that changes a result. Non-triangle primitives are skipped with a
 warning. External files need a `loadUri` that can fetch them.
+`createImageBitmap` (or a custom `decodeImage`) is needed for embedded or
+external textures.
 
-See [`docs/PORTING_PLAYBOOK.md` §10](../../docs/PORTING_PLAYBOOK.md) for the
-upstream references and ADR-0022 for the decisions.
+## Public API
+
+`loadGltf`, `GltfImportOptions`, `GltfImport`, `GltfError`,
+`browserImageDecoder`, `ImageDecoder`, `DecodedImage`, `parseRadianceHdr`,
+`RadianceHdrImage` (ADR-0025).
+The low-level document decoder and material/transform helpers are internal.
+
+Upstream references and decisions:
+[`docs/PORTING_PLAYBOOK.md` §10](https://github.com/mode777/lightmapper-web/blob/main/docs/PORTING_PLAYBOOK.md)
+and ADR-0022 in
+[`docs/DECISIONS.md`](https://github.com/mode777/lightmapper-web/blob/main/docs/DECISIONS.md).
+
+## License
+
+MIT — see `LICENSE` and `NOTICE.md` (Godot Engine, xatlas).

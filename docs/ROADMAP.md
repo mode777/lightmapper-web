@@ -379,6 +379,50 @@ Everything here is unit-testable without a GPU.
   open: the visual-parity check against a native Godot bake when a GPU
   machine is available (playbook §7).
 
+## M7 — Library packaging & release polish ✅ (2026-12-15)
+
+- [x] Curated public entry points for all five packages, pinned by
+      `public-api.test.ts` snapshot tests; driver internals unexported
+      (ADR-0025)
+- [x] Package `exports` maps dist-only (`types` → `dist/index.d.ts`,
+      `import`/`default` → `dist/index.js`, `./package.json`); source
+      resolution for the monorepo via `tsconfig` paths and Vite/Vitest
+      aliases; `files` ships `dist` + README/LICENSE/NOTICE, no `src`/tests
+- [x] `@webgpu/types` dependency + d.ts reference in `@lightmapper/core`
+      (consumers typecheck without a manual `types` entry)
+- [x] Clean package DAG: gbuffer is a leaf (material types + pinned local
+      binary16 copy), core bundles shaders and drops the runtime shaders dep
+- [x] Per-package READMEs, legal-file sync/check, metadata, `sideEffects:
+      false`, `publishConfig.access: public`, coordinated 0.1.0 version
+- [x] Tarball checks (`check:packs`: contents/exports, `publint --strict`,
+      `attw --profile esm-only`) and clean-project consumer smoke test
+      (`check:consumer`: tarball install, Node import, strict `tsc`, Vite
+      build with workers/wasm/WGSL)
+- [x] Release tooling: `tools/version.mjs`, `tools/release-check.mjs`,
+      `tools/sync-legal.mjs`, `docs/RELEASING.md`, `CHANGELOG.md`, and the
+      `v*` tag → provenance-publish workflow (`publish.yml`)
+- [x] Consumer docs + sample: `docs/USAGE.md`, `examples/basic`, TypeDoc
+      (`npm run docs:api`), root README refresh, DESIGN/ARCHITECTURE/TECH_STACK
+      updated
+
+## Showcase page & HDRI input ✅ (2026-12-15)
+
+- [x] `demos/cornell` is a mobile-friendly showcase: scene picker with
+      Cornell Box, a procedural Sponza-inspired Atrium (sun + procedural sky
+      environment), Suzanne under a real studio HDRI (Khronos glTF sample
+      unwrapped on load + Poly Haven CC0 HDRI) and glTF upload; roadmap card
+      removed, M2–M5 stage diagnostics kept in a collapsed developer panel so
+      the remote analytic checks still pass (ADR-0026)
+- [x] Viewer: per-scene cameras/probe-sphere orbits, transparent canvas with
+      a tone-mapped environment backdrop, two-pointer pinch zoom; offscreen
+      self-check path unchanged
+- [x] `@lightmapper/io`: `parseRadianceHdr` Radiance RGBE `.hdr` equirect
+      decoder (flat/old-RLE/new-RLE) for `scene.setEnvironment({ panorama })`
+- [x] Showcase scenes pinned by CPU tests (atlas layout ≤ 1024² × 1 slice,
+      acceleration structure, probes, materials, HDR parsing/composition)
+- [x] Verified on software WebGPU: `--stage m2` still passes on the rebuilt
+      showcase page and the desktop page renders the showcase layout cleanly
+
 ## Post-M6 candidates (not scheduled)
 
 - Area lights (master/4.6-only; `lm_area_lights_inc.glsl` + `Light` fields)

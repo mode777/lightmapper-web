@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import selfCheckSource from '../../../tools/selfcheck/m4-indirect-light.js?raw';
-import { BakeScene, blitMeshesIntoAtlas, createAccelerationStructures, f16ToF32, f32ToF16, probePositionsXyz } from '../src/index.js';
+import { BakeScene, blitMeshesIntoAtlas, createAccelerationStructures, f16ToF32, f32ToF16, probePositionsXyz } from './internal.js';
 // The fixture part of the self-check mirrors the demo's fixture scene; one test
 // runs it against a stub bake of the real thing.
 import { fixtureScene } from '../../../demos/cornell/src/fixture.js';

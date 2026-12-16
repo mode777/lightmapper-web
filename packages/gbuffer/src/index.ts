@@ -29,8 +29,22 @@
  * chart's own space).
  */
 
-import { f32ToF16 } from '@lightmapper/core';
-import type { AlbedoOnUv2Image, EmissionOnUv2Image, GltfLikeMaterial } from '@lightmapper/core';
+import { f32ToF16 } from './float16.js';
+import type {
+  AlbedoOnUv2Image,
+  ColorRgb,
+  EmissionOnUv2Image,
+  GltfLikeMaterial,
+  MaterialTexture,
+} from './types.js';
+
+export type {
+  AlbedoOnUv2Image,
+  ColorRgb,
+  EmissionOnUv2Image,
+  GltfLikeMaterial,
+  MaterialTexture,
+} from './types.js';
 
 /** Triangle-soup mesh in UV2 chart space (0–1). */
 export interface Uv2Mesh {
@@ -46,13 +60,6 @@ export interface Uv2Mesh {
    */
   uv?: Float32Array;
   triangleCount: number;
-}
-
-/** An rgba8 texture of a material. */
-export interface MaterialTexture {
-  width: number;
-  height: number;
-  data: Uint8Array<ArrayBuffer>;
 }
 
 /** Default material (Godot surfaces without a material bake as white). */

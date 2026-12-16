@@ -1,22 +1,47 @@
 {
   "name": "@lightmapper/unwrap",
-  "version": "0.0.1",
-  "description": "Lightmap UV unwrapping for the WebGPU port of Godot's lightmapper \u2014 xatlas with Godot's presets",
+  "version": "0.1.0",
+  "description": "Lightmap UV unwrapping for the WebGPU port of Godot's lightmapper — xatlas with Godot's presets",
   "license": "MIT",
   "type": "module",
+  "sideEffects": false,
   "main": "./dist/index.js",
-  "types": "./src/index.ts",
+  "types": "./dist/index.d.ts",
   "exports": {
     ".": {
-      "types": "./src/index.ts",
-      "development": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
       "default": "./dist/index.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "files": [
-    "src",
-    "dist"
+    "dist",
+    "LICENSE",
+    "NOTICE.md",
+    "README.md"
   ],
+  "keywords": [
+    "lightmapper",
+    "webgpu",
+    "lightmap",
+    "uv",
+    "unwrap",
+    "xatlas",
+    "godot"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mode777/lightmapper-web.git",
+    "directory": "packages/unwrap"
+  },
+  "homepage": "https://github.com/mode777/lightmapper-web#readme",
+  "bugs": {
+    "url": "https://github.com/mode777/lightmapper-web/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "dependencies": {
     "xatlas-wasm": "^0.2.0"
   },

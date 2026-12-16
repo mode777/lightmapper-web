@@ -9,7 +9,7 @@ import {
   triangleBoxOverlap,
   type AccelMesh,
   type Vec3,
-} from '../src/index.js';
+} from './internal.js';
 import { recordingDevice, withFakeAccelWorker } from './helpers/fake-gpu.js';
 
 /**

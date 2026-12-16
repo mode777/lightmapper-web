@@ -1,4 +1,4 @@
-import { BakeScene, ParamsRing, type GpuBake, type GpuBakeParameters } from '../../src/index.js';
+import { BakeScene, ParamsRing, type GpuBake, type GpuBakeParameters } from '../internal.js';
 import { createAccelerationStructures } from '../../src/accel/accel.js';
 import type { AccelRequestMessage, AccelResponseMessage } from '../../src/accel/worker.js';
 import { GpuResourceRegistry } from '../../src/driver/registry.js';

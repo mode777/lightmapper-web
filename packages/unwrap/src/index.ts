@@ -79,7 +79,7 @@ export interface UnwrapResult {
 let modulePromise: Promise<XAtlasModule> | null = null;
 
 /** Get (or create) the shared xatlas wasm module. */
-export function getXAtlasModule(): Promise<XAtlasModule> {
+function getXAtlasModule(): Promise<XAtlasModule> {
   modulePromise ??= createXAtlas();
   return modulePromise;
 }
@@ -375,8 +375,6 @@ export async function unwrapSoup(
   return rebuildSoup(positions, normals, result);
 }
 
-/* Browser worker hosting (the classes are lazy — constructing the worker
- * is the only browser-specific step). */
+/* Browser worker hosting (lazy — constructing the worker is the only
+ * browser-specific step). */
 export { UnwrapWorker } from './unwrap-worker-client.js';
-export type { LightmapUnwrapRequestMessage, UnwrapRequestMessage, UnwrapResponseMessage } from './worker.js';
-

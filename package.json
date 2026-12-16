@@ -1,26 +1,40 @@
 {
   "name": "lightmapper-web",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "private": true,
   "description": "Monorepo for the WebGPU port of Godot's lightmapper",
   "license": "MIT",
   "type": "module",
   "workspaces": [
     "packages/*",
-    "demos/*"
+    "demos/*",
+    "examples/*"
   ],
   "scripts": {
-    "typecheck": "tsc -p packages/core/tsconfig.json && tsc -p packages/shaders/tsconfig.json && tsc -p packages/unwrap/tsconfig.json && tsc -p packages/gbuffer/tsconfig.json && tsc -p packages/io/tsconfig.json && tsc -p demos/cornell/tsconfig.json",
+    "typecheck": "tsc -p packages/core/tsconfig.json && tsc -p packages/shaders/tsconfig.json && tsc -p packages/unwrap/tsconfig.json && tsc -p packages/gbuffer/tsconfig.json && tsc -p packages/io/tsconfig.json && tsc -p demos/cornell/tsconfig.json && tsc -p examples/basic/tsconfig.json",
     "test": "vitest run",
     "build:demo": "npm run build -w demos/cornell",
+    "build:examples": "npm run build -w @lightmapper/example-basic",
     "check:shaders": "cargo run --quiet --manifest-path tools/wgsl-check/Cargo.toml",
     "verify": "npm run typecheck && npm run test && npm run build:demo",
     "build:packages": "npm run build -w @lightmapper/shaders && npm run build -w @lightmapper/gbuffer && npm run build -w @lightmapper/unwrap && npm run build -w @lightmapper/core && npm run build -w @lightmapper/io",
-    "check:packages": "node tools/check-packages.mjs"
+    "check:packages": "node tools/check-packages.mjs",
+    "check:legal": "node tools/sync-legal.mjs --check",
+    "sync:legal": "node tools/sync-legal.mjs",
+    "check:packs": "node tools/check-packs.mjs",
+    "check:consumer": "node tools/check-consumer.mjs",
+    "check:all": "npm run check:legal && npm run build:packages && npm run check:packages && npm run check:packs && npm run check:consumer",
+    "docs:api": "typedoc",
+    "release:version": "node tools/version.mjs",
+    "release:check": "node tools/release-check.mjs"
   },
   "devDependencies": {
+    "@arethetypeswrong/cli": "^0.18.6",
+    "@types/node": "^26.6.12",
     "@webgpu/types": "^0.1.44",
+    "publint": "^0.3.25",
     "tsup": "^9.0.0",
+    "typedoc": "^0.28.20",
     "typescript": "^5.5.0",
     "vite": "^6.0.0",
     "vitest": "^2.0.0"

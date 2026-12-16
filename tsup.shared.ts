@@ -42,13 +42,15 @@ export function packageConfig(options: {
   bundle?: string[];
   /** Packages to leave external (in addition to everything in `dependencies`). */
   external?: string[];
+  /** Banner prepended to every emitted `.d.ts` (e.g. a triple-slash types reference). */
+  dtsBanner?: string;
 }): Options {
   return defineConfig({
     entry: options.entry,
     format: ['esm'],
     target: 'es2022',
     platform: 'neutral',
-    dts: true,
+    dts: options.dtsBanner === undefined ? true : { banner: options.dtsBanner },
     sourcemap: true,
     clean: true,
     splitting: false,

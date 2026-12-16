@@ -26,7 +26,7 @@ import {
   writeRasterSeamsPushConstant,
   type GpuLight,
   type GpuRasterSeamsPushConstant,
-} from '../src/index.js';
+} from './internal.js';
 import { createAccelerationStructures } from '../src/accel/accel.js';
 import {
   entryBuffer,

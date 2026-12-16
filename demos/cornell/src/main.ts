@@ -120,13 +120,22 @@ function limitsTable(rows: ProbeRow[]): string {
 /* ------------------------------------------------------------------ */
 
 async function runProbe(): Promise<void> {
+  const setBadge = (text: string, ok: boolean): void => {
+    const badge = document.getElementById('gpu-badge');
+    if (badge === null) return;
+    badge.textContent = text;
+    badge.classList.toggle('is-ready', ok);
+    badge.classList.toggle('is-error', !ok);
+  };
+
   if (!('gpu' in navigator) || !navigator.gpu) {
+    setBadge('WebGPU unavailable', false);
     setText(
       'probe',
       `<p><span class="status-err">WebGPU is not available in this browser.</span></p>
        <p class="hint">Try a recent Chrome/Edge (113+), or Safari 18+ / iOS 18+. On Linux you may need
        <code>chrome://flags/#enable-unsafe-webgpu</code>. Headless/CI recipes are documented in
-       docs/ROADMAP.md §Verification.</p>`,
+       docs/PORTING_PLAYBOOK.md §7.</p>`,
     );
     setText('m6-status', '<span class="status-err">The bake needs WebGPU: this browser does not have it (see above).</span>');
     return;
@@ -139,6 +148,7 @@ async function runProbe(): Promise<void> {
     adapter = null;
   }
   if (!adapter) {
+    setBadge('No WebGPU adapter', false);
     setText(
       'probe',
       `<p><span class="status-warn">WebGPU exists but no adapter was returned</span> (possible on GPU-less machines or blocklisted drivers).</p>`,
@@ -154,6 +164,7 @@ async function runProbe(): Promise<void> {
     device = null;
   }
   if (!device) {
+    setBadge('WebGPU error', false);
     setText('probe', `<p><span class="status-err">Adapter found but device creation failed.</span></p>`);
     setText('m6-status', '<span class="status-err">The GPU device could not be created: the bake cannot run.</span>');
     return;
@@ -179,6 +190,7 @@ async function runProbe(): Promise<void> {
     { name: 'float32-filterable', value: adapter.features.has('float32-filterable') ? 'yes' : 'no (panorama → rgba16f, ADR-0006)' },
   ];
 
+  setBadge('WebGPU ready', true);
   setText(
     'probe',
     `<p><span class="status-ok">WebGPU is working.</span></p>${limitsTable(rows)}`,
@@ -931,21 +943,40 @@ function wireAutorun(): void {
     }
   }
   if (stage === 'm6') {
+    const scene = params.get('scene');
+    const allowedScenes = ['procedural', 'sponza', 'suzanne-hdri', 'gltf-uv2', 'gltf-unwrap'];
+    if (scene !== null && allowedScenes.includes(scene)) {
+      m6.selectScene(scene as Parameters<typeof m6.selectScene>[0], { updateStatus: false });
+    }
+    const quality = params.get('quality');
+    if (quality !== null && quality in QUALITY_RAY_COUNT) {
+      const select = document.getElementById('m6-quality') as HTMLSelectElement | null;
+      if (select !== null) select.value = quality;
+    }
     const setSelect = (id: string, value: string | null, allowed: readonly string[]): void => {
       if (value === null || !allowed.includes(value)) return;
       const select = document.getElementById(id) as HTMLSelectElement | null;
       if (select !== null) select.value = value;
     };
-    setSelect('m6-scene', params.get('scene'), ['procedural', 'gltf-uv2', 'gltf-unwrap']);
     setSelect('m6-atlas', params.get('atlas'), ['512', '1024', '2048']);
     const bounces = document.getElementById('m6-bounces') as HTMLInputElement | null;
     const bouncesOut = document.getElementById('m6-bounces-out');
     if (bounces !== null && bouncesOut !== null && params.get('bounces') !== null) {
-      bounces.value = params.get('bounces')!;
+      const value = Math.max(Number(bounces.min || 0), Number(params.get('bounces')));
+      bounces.value = String(value);
       bouncesOut.textContent = bounces.value;
     }
     const denoise = document.getElementById('m6-denoise') as HTMLInputElement | null;
     if (denoise !== null && params.get('denoise') !== null) denoise.checked = params.get('denoise') === '1';
+    const exposure = params.get('exposure');
+    if (exposure !== null) {
+      const input = document.getElementById('m6-exposure') as HTMLInputElement | null;
+      const out = document.getElementById('m6-exposure-out');
+      if (input !== null) {
+        input.value = exposure;
+        if (out !== null) out.textContent = Number(exposure).toFixed(1);
+      }
+    }
   }
   const run =
     stage === 'm2' ? runM2Stage : stage === 'm3' ? runM3Stage : stage === 'm4' ? runM4Stage : stage === 'm5' ? runM5Stage : () => m6.run();

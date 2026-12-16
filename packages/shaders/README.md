@@ -1,11 +1,40 @@
 # @lightmapper/shaders
 
 WGSL ports of Godot's lightmapper shaders
-(`godot/modules/lightmapper_rd/*.glsl` @ `67421f36e5069e62573c44beb8dd2f8f91e065b0`).
+(`godot/modules/lightmapper_rd/*.glsl` @ `67421f36e5069e62573c44beb8dd2f8f91e065b0`),
+exported as ready-to-compile source strings.
+
+## Install & usage
+
+```sh
+npm install @lightmapper/shaders
+```
+
+```ts
+import { lmPrimary, resolveIncludes } from '@lightmapper/shaders';
+
+const code = resolveIncludes(lmPrimary); // inlines #include "*.wgsl" once, Godot preprocessor style
+const module = device.createShaderModule({ code });
+```
+
+Each kernel is exported as a resolved WGSL source string (`lmRaster`,
+`lmUnocclude`, `lmPrimary`, `lmSecondary`, `lmLightProbes`, `lmPackL1`,
+`lmDenoise`, `lmDenoiseShadowmask`, `lmDilate`, `lmDilateShadowmask`,
+`lmBlendSeamsLines`, `lmBlendSeamsTriangles`), alongside the raw shared
+snippets (`lmCommonInc`, `lmTraceInc`, `lmParamsInc`, `lmDirectLightInc`,
+`lmIndirectLightInc`, `lmDilateInc`, `lmDenoiseInc`) and `resolveIncludes`.
+Usually you do not compile these yourself — `@lightmapper/core` bundles and
+drives them — but they are published for custom pipelines and inspection.
+The package is ESM-only, dependency-free, and works in any browser/Node
+environment.
+
+Full contract and upstream decisions:
+[`docs/DESIGN.md`](https://github.com/mode777/lightmapper-web/blob/main/docs/DESIGN.md),
+[`docs/PORTING_PLAYBOOK.md`](https://github.com/mode777/lightmapper-web/blob/main/docs/PORTING_PLAYBOOK.md).
 
 ## Conventions (binding to follow for every new kernel)
 
-See `docs/PORTING_PLAYBOOK.md` and `docs/DESIGN.md §5` for the full contract:
+See `docs/PORTING_PLAYBOOK.md` and `docs/DESIGN.md §5` for the full contract (in the [repository](https://github.com/mode777/lightmapper-web/blob/main/docs)).
 
 - `group(0)` — the shared base set, mirroring `lm_common_inc.glsl`
   (declared once in `lm_common_inc.wgsl`):
@@ -95,8 +124,13 @@ M5: the dilate replaces a lit texel with its first lit neighbor, so the
 finished lightmap is shifted one texel (`lm_dilate_inc.wgsl`); the seam
 blend's fixed blend factor and inherited half-pixel offset live in the
 driver (`stages/blendseams.ts`). They are listed with evidence in
-`docs/PORTING_PLAYBOOK.md §9`; changing one needs an ADR.
+[`docs/PORTING_PLAYBOOK.md` §9](https://github.com/mode777/lightmapper-web/blob/main/docs/PORTING_PLAYBOOK.md); changing one needs an ADR.
 
 Before asking for visual verification of a raster stage, run
-`python3 tools/verify-demo-remote.py` (see `docs/PORTING_PLAYBOOK.md §7`):
+`python3 tools/verify-demo-remote.py` (see [`docs/PORTING_PLAYBOOK.md` §7](https://github.com/mode777/lightmapper-web/blob/main/docs/PORTING_PLAYBOOK.md)):
 naga only proves a kernel *parses*, and WebGPU validation errors never throw.
+
+
+## License
+
+MIT — see `LICENSE` and `NOTICE.md` (Godot Engine, JNLM/YoctoImageDenoiser).

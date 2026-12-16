@@ -43,11 +43,26 @@ jobs:
       # The published packages: tsup bundles (ESM + d.ts), then a check that
       # the dist entries import and keep their worker URLs and WGSL strings
       # (M6, ADR-0012's follow-through).
+      - name: Check legal files (LICENSE / NOTICE copies)
+        run: npm run check:legal
+
       - name: Build packages
         run: npm run build:packages
 
       - name: Check package builds
         run: npm run check:packages
+
+      - name: Check package tarballs, publint and arethetypeswrong
+        run: npm run check:packs
+
+      - name: Consumer smoke test from packed tarballs
+        run: npm run check:consumer
+
+      - name: Build example
+        run: npm run build:examples
+
+      - name: Build API docs
+        run: npm run docs:api
 
       - name: Build demo
         run: npm run build:demo

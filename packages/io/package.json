@@ -1,25 +1,51 @@
 {
   "name": "@lightmapper/io",
-  "version": "0.0.1",
-  "description": "glTF input for the WebGPU port of Godot's lightmapper \u2014 GLB / .gltf files as bake scenes, with Godot's import conventions",
+  "version": "0.1.0",
+  "description": "glTF 2.0 and HDRI input for the WebGPU port of Godot's lightmapper \u2014 GLB/.gltf scenes and Radiance .hdr panoramas",
   "license": "MIT",
   "type": "module",
+  "sideEffects": false,
   "main": "./dist/index.js",
-  "types": "./src/index.ts",
+  "types": "./dist/index.d.ts",
   "exports": {
     ".": {
-      "types": "./src/index.ts",
-      "development": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
       "default": "./dist/index.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "files": [
-    "src",
-    "dist"
+    "dist",
+    "LICENSE",
+    "NOTICE.md",
+    "README.md"
   ],
+  "keywords": [
+    "lightmapper",
+    "webgpu",
+    "gltf",
+    "glb",
+    "lightmap",
+    "godot",
+    "hdr",
+    "hdri"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mode777/lightmapper-web.git",
+    "directory": "packages/io"
+  },
+  "homepage": "https://github.com/mode777/lightmapper-web#readme",
+  "bugs": {
+    "url": "https://github.com/mode777/lightmapper-web/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "dependencies": {
-    "@lightmapper/core": "0.0.1",
-    "@lightmapper/unwrap": "0.0.1"
+    "@lightmapper/core": "^0.1.0",
+    "@lightmapper/unwrap": "^0.1.0"
   },
   "scripts": {
     "build": "tsup"

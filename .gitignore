@@ -20,3 +20,6 @@ golden/**/*.bin
 
 # python
 __pycache__/
+
+# generated API docs
+/docs/api/

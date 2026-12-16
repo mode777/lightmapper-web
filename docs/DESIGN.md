@@ -1,10 +1,23 @@
 # Design
 
-*Last updated: 2026-12-15 (M6). This document is the **authoritative**
+*Last updated: 2026-12-15 (M7: library packaging). This document is the **authoritative**
 specification for the public API, data contracts and WGSL binding map.
 Implementation files (TS + WGSL) must stay in lock-step with it.*
 
 ## 1. Public API sketch (M1 target; refinements welcome via ADR)
+
+> **Packages and entry points (ADR-0025).** The public surface is split across
+> five ESM packages with curated root exports: `@lightmapper/core` (the API
+> below, scene model, output helpers, capability checks and CPU data-plane
+> helpers), `@lightmapper/io` (`loadGltf`, `GltfError`, `parseRadianceHdr`,
+> image-decoder types),
+> `@lightmapper/unwrap` (`unwrapForLightmap`, `unwrapMesh`, `unwrapSoup`,
+> `UnwrapWorker`, presets), `@lightmapper/gbuffer` (`renderMaterialOnUv2` and
+> the material/UV2-image types), `@lightmapper/shaders` (kernel strings and
+> `resolveIncludes`). Package `exports` resolve built `dist` ESM +
+> `.d.ts`; `@lightmapper/core` carries the `@webgpu/types` reference for its
+> declarations. Driver internals (stages, bind groups, resource registry, GPU
+> wire layouts, worker clients) are not exported from the package roots.
 
 > **Realized (ADR-0017, ADR-0020, ADR-0021):** `bakeGBuffer(scene, options)`
 > (M2), `bakeDirectLight(scene, options)` (M3), `bakeIndirectLight(scene,
@@ -104,7 +117,9 @@ scene.addSpotLight({ position, direction, color, energy, indirectEnergy,
   range, attenuation, angleDeg, spotAttenuation, size, shadowBlur, static: true });
 
 scene.setEnvironment({
-  panorama?: ImageBitmap | { width; height; data: Float32Array },  // equirect; converted to rgba16f (ADR-0006)
+  panorama?: ImageBitmap | { width; height; data: Float32Array },  // equirect linear RGB/RGBA or ImageBitmap;
+                                                                    // converted to rgba16f (ADR-0006).
+                                                                    // Radiance .hdr: parseRadianceHdr(bytes) from @lightmapper/io
   rotation?: Mat3,                                                  // env_transform
 });
 
@@ -444,8 +459,10 @@ writes would not fit one.
 ## 6. Outputs
 
 - Lightmaps: per-slice `Uint16Array` (rgba16float), plus `meshRects` (slice,
-  offset, scale in atlas UV terms) — directly consumable as WebGPU textures or
-  convertible by `@lightmapper/io` to PNG (tonemapped) / EXR (HDR).
+  offset, scale in atlas UV terms) — directly consumable as WebGPU textures;
+  `@lightmapper/core` exposes PNG preview helpers (`lightToPreview`,
+  `lightToPngBlob`, `toneMapRgb`, `lightStats`, `compareWithNative`). HDR EXR
+  output is not implemented yet (post-M6 candidate).
 - Direct light (M3, `bakeDirectLight`): `lightmap` is Godot's
   `light_accum_tex` after the primary pass (the static lights' direct
   contribution, `exposure_normalization` applied — what later passes
@@ -478,11 +495,13 @@ writes would not fit one.
   its textures are RGBH), so a texel is lit where alpha ≥ 0.5 — after the
   dilate that includes up to `4 × supersampling` texels of padding around
   every chart.
-- Consumers (M6): the `Lightmapper` class returns the finished lightmap as
+- Consumers (M6/M7): the `Lightmapper` class returns the finished lightmap as
   `lightmaps` (the same arrays); `@lightmapper/io` turns a glTF document into
   a `BakeScene`; the demo's viewer (ADR-0024) samples a lightmap slice over
   each mesh's atlas rect and evaluates probe irradiance with the renderer's
-  constants — a reference for what a consumer has to do, not a package.
+  constants — a reference for what a consumer has to do, not a package. The
+  published consumer surface is documented in `docs/USAGE.md` and pinned by
+  the package public-API snapshot tests (ADR-0025).
 - Shadowmasks (M5): `shadowmasks` is null unless `bakeShadowmask` was
   requested and the scene has a dynamic directional light; otherwise
   `{ width, height, data: Uint8Array }` per slice — the red channel of

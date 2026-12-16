@@ -539,3 +539,128 @@ new ADR that references the old one — never edit history.
   self-check can fail a broken viewer for a real reason; anyone wanting a
   scene renderer should use three.js/Babylon with the atlas, which is what
   `packages/adapters` is for (post-M6).
+
+
+## ADR-0025: Published library surface — curated exports, dist-only conditions, fixed-group releases
+
+- **Status:** Accepted (2026-12-15)
+- **Context:** The packages are now meant to be consumed as a library by
+  external projects, not only by the monorepo's demo. M6's package polish
+  (ADR-0023) left consumer-breaking details: every package pointed `types`
+  and the `exports` `types`/`development` conditions at TypeScript sources
+  (which import `?raw` WGSL that is not shipped), `@webgpu/types` was only a
+  root devDependency although `GPUDevice` appears in the public `.d.ts`,
+  tarballs shipped `src` but no `LICENSE`/`NOTICE.md`, `@lightmapper/gbuffer`
+  and `@lightmapper/core` depended on each other, core's `index.ts` exported
+  every driver internal with `export *`, and there was no release/publish
+  path or tarball-level consumer check.
+- **Decision:**
+  1. **Curated public entry points.** Each package's root `index.ts` exports
+     an explicit list of public symbols; driver internals are not exported
+     (tests import them through test-only re-export helpers). A
+     `public-api.test.ts` snapshot in every package pins the runtime surface.
+     The core surface is the `Lightmapper`/`bake*` API, scene model, output
+     helpers, capability checks, and the documented CPU helpers
+     (`blitMeshesIntoAtlas`, `createAccelerationStructures`).
+  2. **Dist-only package conditions.** `exports` maps `types` →
+     `./dist/index.d.ts`, `import`/`default` → `./dist/index.js`, plus
+     `./package.json`; `main`/`types` match. The `development` condition is
+     removed. The monorepo keeps source resolution through `tsconfig.base.json`
+     `paths` and Vite/Vitest aliases, so contributors still need no build
+     step; `files` ships only `dist` (source maps include `sourcesContent`)
+     plus `README.md`, `LICENSE`, `NOTICE.md`.
+  3. **Self-contained types.** `@lightmapper/core` depends on
+     `@webgpu/types` and its emitted `index.d.ts` starts with
+     `/// <reference types="@webgpu/types" />` (via tsup's dts banner), so
+     consumers typecheck without adding a global `types` entry.
+  4. **Clean package DAG.** `core → gbuffer` only: material/UV2-image types
+     live in `@lightmapper/gbuffer` (re-exported by core) and gbuffer's
+     binary16 writer is a leaf copy of core's, pinned bit-identical by
+     `packages/gbuffer/test/float16-parity.test.ts`. Core bundles
+     `@lightmapper/shaders` and no longer lists it as a runtime dependency.
+     `unwrap` and `shaders` remain leaves; `io → core + unwrap`.
+  5. **Legal and metadata per package.** Identical `LICENSE`/`NOTICE.md`
+     copies are synced by `tools/sync-legal.mjs` (checked in CI); each
+     package has its own README, repository/homepage/bugs/keywords,
+     `sideEffects: false`, `publishConfig.access: public` and a version in
+     the fixed group (0.1.0).
+  6. **Verification at the consumer boundary.** `check:packs` runs
+     `npm pack --dry-run` (contents/exports assertions), `publint --strict`
+     and `@arethetypeswrong/cli --profile esm-only`; `check:consumer` packs
+     the tarballs, installs them into a clean temp project, runs a Node
+     import check, `tsc` with `types: []` (strict, `skipLibCheck: false`) and
+     a Vite build that must emit both workers and the `xatlas-wasm` wasm
+     asset with the WGSL bundled.
+  7. **Release flow.** Coordinated versions via `tools/version.mjs`; a
+     `v*` tag runs `release-check`, all checks, and publishes the five
+     packages in dependency order with `npm publish --provenance --access
+     public` (`.github/workflows/publish.yml`, `docs/RELEASING.md`).
+     TypeDoc (`npm run docs:api`), a usage guide, package READMEs and
+     `examples/basic` document the library surface.
+- **Consequences:** External consumers resolve built ESM + declarations with
+  no source/WGSL assumptions and get WebGPU types automatically; the
+  monorepo still resolves sources directly via aliases/paths. Shipping only
+  `dist` means the source maps carry the original TS for debugging. Package
+  versions move together; a change in one package bumps all five. The
+  consumer checks are the guard against packaging regressions that unit tests
+  cannot see. Structural changes to the public symbol list are deliberate
+  (snapshot test + changelog).
+
+
+## ADR-0026: Showcase page, procedural showcase scenes, and Radiance HDR input
+
+- **Status:** Accepted (2026-12-15)
+- **Context:** The GitHub Pages demo grew out of the milestone diagnostics:
+  it had a Roadmap status card, per-stage M2–M5 cards up front, and a
+  Cornell-only bake card. It is now the public showcase of the library and
+  needs to feel like one on phones as well as desktops, show several famous
+  demo scenes, and demonstrate HDRI image-based lighting. The core already
+  accepted equirect environment panoramas as linear float RGB/RGBA or
+  `ImageBitmap` (`EnvironmentPanorama`, ADR-0006), but browser image decoding
+  cannot read Radiance `.hdr` files, so there was no easy path from an HDRI
+  file to `scene.setEnvironment`.
+- **Decision:**
+  1. `demos/cornell` is rebuilt as a mobile-first **showcase**: a scene
+     picker, a large viewer, compact bake/display controls in a responsive
+     grid, and collapsible details for advanced settings, timings and
+     downloads. The Roadmap status card is removed. The M2–M5 stage
+     diagnostics stay in the DOM (inside a collapsed developer-diagnostics
+     panel) with their IDs intact so `tools/verify-demo-remote.py` and the
+     self-checks keep working unchanged.
+  2. Scene presets:
+     - **Cornell Box** (`fixtureScene()`, unchanged; keeps the `procedural`
+       kind and its frozen golden-comparison geometry),
+     - **Sponza Atrium** — a procedural Sponza-inspired open-air colonnade
+       (`sponzaScene()`): checker floor, arched back portal, columns and roof
+       beams, colored banners, a warm static sun and a procedural sky
+       environment float panorama,
+     - **Suzanne Studio** (`suzanne-hdri`) — the Khronos glTF Sample Assets
+       Suzanne (CC0, `demos/cornell/public/models/suzanne/`), unwrapped on
+       load by the xatlas worker, on a checker floor and pedestal, lit only by
+       the Poly Haven `studio_small_08_1k.hdr` environment (CC0,
+       `demos/cornell/public/hdri/`). Its metallic texture is overridden to
+       metallic 0 in the showcase because the lightmapper bakes diffuse
+       albedo only; environment-only lighting requires at least one bounce
+       (the UI clamps the bounce minimum to 1 for this scene),
+     - **Your glTF** (existing file path).
+  3. `@lightmapper/io` gains `parseRadianceHdr(bytes)` → `{ width, height,
+     data: Float32Array }` (linear RGB, row 0 = +Y): a dependency-free
+     Radiance RGBE decoder supporting flat, old-RLE and new-RLE scanlines,
+     resolution sign flips, and validation errors. This is the missing
+     browser-side HDRI decoder; the result is directly accepted by
+     `scene.setEnvironment({ panorama })`.
+  4. The viewer supports a transparent canvas clear (CSS backdrop preview
+     generated from the scene's float environment by
+     `panoramaPreviewDataUrl`, or the default dark gradient), per-scene
+     default cameras and probe-sphere orbits, and two-pointer pinch zoom for
+     touch devices. The offscreen self-check target keeps the opaque clear.
+  5. Showcase scenes are covered by CPU-pipeline tests (atlas layout,
+     acceleration structure, probes, materials, HDRI parsing and composition).
+- **Consequences:** The showcase demonstrates both analytic and environment
+  lighting, glTF + xatlas import, and multiple material/geometry styles; it
+  stays within 1024² × 1 slice per scene for the new presets. HDRI lighting
+  is supported end to end (float panorama upload in core, `.hdr` decoding in
+  io) with the documented caveat that environment-only scenes need bounces
+  ≥ 1. The new CC0 assets add ~3.2 MB to the demo's static files, fetched
+  lazily only when their scenes are selected. Existing verification hooks
+  and the M2–M6 analytic checks are preserved.

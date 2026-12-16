@@ -52,6 +52,8 @@ export interface ViewerFrameOptions {
   showStatic?: boolean;
   /** Draw the static meshes unlit (their albedo only) — a diagnostic view. Default false. */
   unlit?: boolean;
+  /** Clear the colour target fully transparent (the CSS backdrop shows through) — canvas mode. Default false. */
+  transparent?: boolean;
 }
 
 export interface ViewerTarget {
@@ -430,7 +432,7 @@ export class Viewer {
       colorAttachments: [
         {
           view: target.colorView,
-          clearValue: { r: 0.035, g: 0.045, b: 0.06, a: 1 },
+          clearValue: { r: 0.035, g: 0.045, b: 0.06, a: options.transparent === true ? 0 : 1 },
           loadOp: 'clear',
           storeOp: 'store',
         },

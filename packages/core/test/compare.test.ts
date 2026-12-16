@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { NATIVE_DIFFERENCE_GAIN, clipToByte, clipToRgba8, compareWithNative, lightExportToPreview } from '../src/index.js';
-import { f32ToF16 } from '../src/index.js';
-import type { ReadbackImage16F } from '../src/index.js';
+import { NATIVE_DIFFERENCE_GAIN, clipToByte, clipToRgba8, compareWithNative, lightExportToPreview } from './internal.js';
+import { f32ToF16 } from './internal.js';
+import type { ReadbackImage16F } from './internal.js';
 
 /** An rgbah image: rgb from `value`, alpha from `alpha`. */
 function image16(width: number, height: number, value: (x: number, y: number) => number[], alpha: (x: number, y: number) => number): ReadbackImage16F {

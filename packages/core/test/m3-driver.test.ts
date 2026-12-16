@@ -16,7 +16,7 @@ import {
   writeParams,
   type GpuBake,
   type GpuBakeParameters,
-} from '../src/index.js';
+} from './internal.js';
 import { GpuResourceRegistry } from '../src/driver/registry.js';
 import type { GBufferTextures } from '../src/driver/stages/gbuffer.js';
 import type { AccelStructures } from '../src/accel/accel.js';

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { UnwrapWorker, type LightmapUnwrapRequestMessage, type UnwrapRequestMessage } from '../src/index.js';
+import { UnwrapWorker } from '../src/index.js';
+import type { LightmapUnwrapRequestMessage, UnwrapRequestMessage } from '../src/worker.js';
 
 /**
  * UnwrapWorker must never leave a request pending: a worker that fails to

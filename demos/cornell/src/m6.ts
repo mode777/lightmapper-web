@@ -22,10 +22,20 @@ import {
   type MeshRect,
   type ReadbackImage16F,
 } from '@lightmapper/core';
-import { loadGltf } from '@lightmapper/io';
+import { loadGltf, parseRadianceHdr } from '@lightmapper/io';
 import { UnwrapWorker } from '@lightmapper/unwrap';
 import { copyLights, sceneToGlb } from './gltf-export.js';
 import { fixtureScene } from './fixture.js';
+import {
+  SHOWCASE_SCENES,
+  finishSuzanneHdriScene,
+  sponzaScene,
+  type DynamicSpec,
+  type FloatPanorama,
+  type ShowcaseSceneInfo,
+  type ShowcaseSceneKind,
+} from './showcase/scenes.js';
+import { panoramaPreviewDataUrl, sceneEnvironmentPanorama } from './showcase/backdrop.js';
 import { DEFAULT_ORBIT, orbitBy, orbitView, projectToPixel, type OrbitCamera } from './viewer/math.js';
 import {
   Viewer,
@@ -37,7 +47,7 @@ import {
 } from './viewer/viewer.js';
 import { addDownloadRow, downloadBlob, rgba8ToPngBlob, setText } from './ui.js';
 
-export type SceneSourceKind = 'procedural' | 'gltf-uv2' | 'gltf-unwrap' | 'file';
+export type SceneSourceKind = ShowcaseSceneKind;
 
 export interface StageTiming {
   /** The stage's message, without its percentage ("Plot direct lighting 34 %" → "Plot direct lighting"). */
@@ -53,6 +63,10 @@ interface SceneBuilt {
   kind: SceneSourceKind;
   label: string;
   notes: string[];
+  /** Metadata for our showcase presets; null for uploaded/files and glTF round-trip variants. */
+  info: ShowcaseSceneInfo | null;
+  camera: OrbitCamera;
+  dynamic: DynamicSpec;
 }
 
 interface LastBake {
@@ -137,6 +151,10 @@ export class M6Controller {
   private frame = 0;
   private lastBake: LastBake | null = null;
   private animateFrom = performance.now();
+  private selectedKind: SceneSourceKind = 'procedural';
+  private currentDynamic: DynamicSpec = SHOWCASE_SCENES.procedural.dynamic;
+  private hdrPromise: Promise<FloatPanorama> | null = null;
+  private suzannePromise: Promise<{ scene: BakeScene; notes: string[] }> | null = null;
 
   /** The capability probe found a device: wire the card up. */
   attach(device: GPUDevice): void {
@@ -148,9 +166,35 @@ export class M6Controller {
       return;
     }
     document.getElementById('run-m6')?.removeAttribute('disabled');
-    setText('m6-status', 'Ready — click Bake.');
     this.wire();
+    const select = document.getElementById('m6-scene') as HTMLSelectElement | null;
+    const initial = this.validKind(select?.value) ? (select!.value as SceneSourceKind) : 'procedural';
+    this.selectScene(initial, { applyDefaults: false, updateStatus: false });
+    setText('m6-status', `Ready — click Bake to light ${this.sceneLabel(initial)}.`);
     this.loop();
+  }
+
+  private validKind(value: unknown): value is SceneSourceKind {
+    return (
+      value === 'procedural' ||
+      value === 'sponza' ||
+      value === 'suzanne-hdri' ||
+      value === 'file' ||
+      value === 'gltf-uv2' ||
+      value === 'gltf-unwrap'
+    );
+  }
+
+  private infoFor(kind: SceneSourceKind): ShowcaseSceneInfo | null {
+    if (kind === 'procedural' || kind === 'sponza' || kind === 'suzanne-hdri') return SHOWCASE_SCENES[kind];
+    return null;
+  }
+
+  private sceneLabel(kind: SceneSourceKind): string {
+    const info = this.infoFor(kind);
+    if (info !== null) return info.title;
+    if (kind === 'file') return 'your glTF scene';
+    return kind === 'gltf-uv2' ? 'the glTF Cornell box (TEXCOORD_1)' : 'the glTF Cornell box (unwrapped)';
   }
 
   /* ---------------------------------------------------------------- */
@@ -158,8 +202,8 @@ export class M6Controller {
   /* ---------------------------------------------------------------- */
 
   private sourceKind(): SceneSourceKind {
-    const value = (document.getElementById('m6-scene') as HTMLSelectElement | null)?.value;
-    return value === 'gltf-uv2' || value === 'gltf-unwrap' || value === 'file' ? value : 'procedural';
+    const select = document.getElementById('m6-scene') as HTMLSelectElement | null;
+    return this.validKind(select?.value) ? (select!.value as SceneSourceKind) : this.selectedKind;
   }
 
   private workerUnwrap(): UnwrapWorker {
@@ -167,10 +211,127 @@ export class M6Controller {
     return this.unwrapWorker;
   }
 
-  /** Build the selected scene (geometry, materials; the fixture's own lights and probes). */
+  /** Fetch + decode the showcase HDRI once (floats, equirect, linear RGB). */
+  private loadHdri(): Promise<FloatPanorama> {
+    if (this.hdrPromise === null) {
+      const promise = (async () => {
+        const response = await fetch(new URL('hdri/studio_small_08_1k.hdr', document.baseURI));
+        if (!response.ok) throw new Error(`fetching the HDRI panorama failed (${response.status} ${response.statusText})`);
+        const hdr = parseRadianceHdr(new Uint8Array(await response.arrayBuffer()));
+        return { width: hdr.width, height: hdr.height, data: hdr.data };
+      })();
+      this.hdrPromise = promise.catch((error: unknown) => {
+        this.hdrPromise = null;
+        throw error;
+      });
+    }
+    return this.hdrPromise;
+  }
+
+  /** Load the Khronos Suzanne glTF + HDRI studio environment once and finish the scene. */
+  private loadSuzanneHdri(): Promise<{ scene: BakeScene; notes: string[] }> {
+    if (this.suzannePromise === null) {
+      const promise = (async () => {
+        const hdr = await this.loadHdri();
+        const base = new URL('models/suzanne/', document.baseURI);
+        const response = await fetch(new URL('Suzanne.gltf', base));
+        if (!response.ok) throw new Error(`fetching Suzanne.gltf failed (${response.status} ${response.statusText})`);
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        const imported = await loadGltf(bytes, {
+          lightmapUv: 'auto',
+          texelSize: 0.02,
+          loadUri: async (uri) => {
+            const res = await fetch(new URL(uri, base));
+            if (!res.ok) throw new Error(`fetching ${uri} failed (${res.status} ${res.statusText})`);
+            return new Uint8Array(await res.arrayBuffer());
+          },
+          unwrapForLightmap: (input) => this.workerUnwrap().unwrapForLightmap(input),
+        });
+        const scene = finishSuzanneHdriScene(imported.scene, hdr);
+        const warnings = imported.warnings.length > 0 ? ` (${imported.warnings.length} loader warning(s))` : '';
+        return {
+          scene,
+          notes: [
+            `Khronos Suzanne glTF${warnings} — unwrapped by xatlas in the worker`,
+            `HDRI studio_small_08_1k.hdr ${hdr.width}×${hdr.height} — environment-only lighting`,
+          ],
+        };
+      })();
+      this.suzannePromise = promise.catch((error: unknown) => {
+        this.suzannePromise = null;
+        throw error;
+      });
+    }
+    return this.suzannePromise;
+  }
+
+  /** A reasonable probe-sphere orbit for an uploaded glTF scene. */
+  private dynamicForScene(scene: BakeScene): DynamicSpec {
+    let minX = Infinity;
+    let minY = Infinity;
+    let minZ = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    let maxZ = -Infinity;
+    for (const mesh of scene.resolveMeshes()) {
+      for (let i = 0; i < mesh.positions.length; i += 3) {
+        const x = mesh.positions[i]!;
+        const y = mesh.positions[i + 1]!;
+        const z = mesh.positions[i + 2]!;
+        if (x < minX) minX = x;
+        if (y < minY) minY = y;
+        if (z < minZ) minZ = z;
+        if (x > maxX) maxX = x;
+        if (y > maxY) maxY = y;
+        if (z > maxZ) maxZ = z;
+      }
+    }
+    if (!Number.isFinite(minX)) return SHOWCASE_SCENES.procedural.dynamic;
+    const cx = (minX + maxX) / 2;
+    const cz = (minZ + maxZ) / 2;
+    const extent = Math.max(maxX - minX, maxY - minY, maxZ - minZ, 0.5);
+    const radius = Math.min(0.5, Math.max(0.12, extent * 0.035));
+    return {
+      center: [cx, minY + radius, cz],
+      orbitX: Math.max(radius * 2, extent * 0.28),
+      orbitZ: Math.max(radius * 2, extent * 0.28),
+      radius,
+      baseColor: [0.86, 0.86, 0.86],
+    };
+  }
+
+  /** Build the selected scene (geometry, materials, lights, environment, probes). */
   async buildScene(kind: SceneSourceKind): Promise<SceneBuilt> {
+    const info = this.infoFor(kind);
+    const camera = info?.camera ?? { ...DEFAULT_ORBIT };
+    const dynamic = info?.dynamic ?? SHOWCASE_SCENES.procedural.dynamic;
+
     if (kind === 'procedural') {
-      return { scene: fixtureScene(), kind, label: 'Cornell box — procedural', notes: [] };
+      return {
+        scene: fixtureScene(),
+        kind,
+        label: 'Cornell box — procedural',
+        notes: ['6 walls · 2 boxes · emissive ceiling lamp · omni + directional light'],
+        info,
+        camera,
+        dynamic,
+      };
+    }
+    if (kind === 'sponza') {
+      const scene = sponzaScene();
+      return {
+        scene,
+        kind,
+        label: 'Sponza-inspired atrium',
+        notes: [`${scene.meshes.length} meshes · ${scene.lights.length} sun + procedural sky environment`],
+        info,
+        camera,
+        dynamic,
+      };
+    }
+    if (kind === 'suzanne-hdri') {
+      const { scene, notes } = await this.loadSuzanneHdri();
+      return { scene, kind, label: 'Suzanne — HDRI studio', notes, info, camera, dynamic };
     }
     const fixture = fixtureScene();
     if (kind === 'file') {
@@ -196,6 +357,9 @@ export class M6Controller {
           `${imported.meshCount} meshes, ${imported.lightCount} lights; ${imported.warnings.length} loader warning(s)`,
           ...imported.warnings.slice(0, 4),
         ],
+        info: null,
+        camera: { ...DEFAULT_ORBIT },
+        dynamic: this.dynamicForScene(imported.scene),
       };
     }
     // The same Cornell box through glTF: geometry and materials from the
@@ -218,7 +382,108 @@ export class M6Controller {
       kind,
       label: kind === 'gltf-uv2' ? 'Cornell box — glTF, TEXCOORD_1' : 'Cornell box — glTF, unwrapped at load',
       notes: [`${imported.meshCount} meshes from a ${(glb.byteLength / 1024).toFixed(1)} KiB GLB`, ...imported.warnings],
+      info: SHOWCASE_SCENES.procedural,
+      camera: { ...DEFAULT_ORBIT },
+      dynamic: SHOWCASE_SCENES.procedural.dynamic,
     };
+  }
+
+  /** Update the scene cards/info panel and (optionally) reset the bake controls to the scene's defaults. */
+  selectScene(kind: SceneSourceKind, options: { applyDefaults?: boolean; updateStatus?: boolean } = {}): void {
+    this.selectedKind = kind;
+    const select = document.getElementById('m6-scene') as HTMLSelectElement | null;
+    if (select !== null && select.value !== kind) select.value = kind;
+    const info = this.infoFor(kind);
+    for (const card of Array.from(document.querySelectorAll<HTMLElement>('.scene-card[data-scene]'))) {
+      const active = card.dataset.scene === kind;
+      card.classList.toggle('is-active', active);
+      if (card.tagName === 'BUTTON') card.setAttribute('aria-pressed', String(active));
+      else card.setAttribute('aria-current', active ? 'true' : 'false');
+    }
+    const title = document.getElementById('scene-info-title');
+    const tag = document.getElementById('scene-info-tag');
+    const description = document.getElementById('scene-info-description');
+    const notes = document.getElementById('scene-info-notes');
+    if (title !== null) title.textContent = info?.title ?? (kind === 'file' ? 'Your glTF scene' : 'Cornell box — glTF');
+    if (tag !== null) tag.textContent = info?.tag ?? (kind === 'file' ? 'Custom' : 'glTF');
+    if (description !== null) {
+      description.textContent =
+        info?.description ??
+        (kind === 'file'
+          ? 'Drop in any .glb or .gltf (with its referenced files) and bake it with Godot’s import conventions.'
+          : 'The Cornell box loaded through the glTF round trip — same geometry and lighting, through the glTF importer.');
+    }
+    if (notes !== null) {
+      notes.textContent =
+        kind === 'suzanne-hdri'
+          ? 'HDRI environment-only lighting — keep at least 1 bounce. Assets: Khronos Suzanne (CC0) + Poly Haven Studio Small 08 (CC0).'
+          : kind === 'sponza'
+            ? 'Warm sun + procedural sky environment.'
+            : '';
+    }
+    const bouncesInput = document.getElementById('m6-bounces') as HTMLInputElement | null;
+    if (bouncesInput !== null) {
+      const minBounces = info?.minBounces ?? 0;
+      bouncesInput.min = String(minBounces);
+      if (Number(bouncesInput.value) < minBounces) {
+        bouncesInput.value = String(minBounces);
+        const out = document.getElementById('m6-bounces-out');
+        if (out !== null) out.textContent = String(minBounces);
+      }
+    }
+    if (info !== null && options.applyDefaults !== false) this.applySceneDefaults(info);
+    if (info !== null) {
+      this.camera = { ...info.camera };
+      this.currentDynamic = { ...info.dynamic };
+    } else {
+      this.camera = { ...DEFAULT_ORBIT };
+      this.currentDynamic = { ...SHOWCASE_SCENES.procedural.dynamic };
+    }
+    this.clearBackdrop();
+    if (options.updateStatus !== false) {
+      setText('m6-status', `Ready — click Bake to light ${info?.title ?? (kind === 'file' ? 'your glTF scene' : 'the glTF scene')}.`);
+    }
+  }
+
+  private applySceneDefaults(info: ShowcaseSceneInfo): void {
+    const setSelect = (id: string, value: string): void => {
+      const select = document.getElementById(id) as HTMLSelectElement | null;
+      if (select !== null) select.value = value;
+    };
+    const setRange = (id: string, value: number, min?: number): void => {
+      const input = document.getElementById(id) as HTMLInputElement | null;
+      if (input === null) return;
+      if (min !== undefined) input.min = String(min);
+      input.value = String(value);
+      const out = document.getElementById(`${id}-out`);
+      if (out !== null) out.textContent = value.toFixed(input.step === '1' ? 0 : 2);
+      if (id === 'm6-bounces') input.value = String(value);
+    };
+    setSelect('m6-quality', info.defaults.quality);
+    setSelect('m6-atlas', String(info.defaults.atlasMaxSize));
+    const bounces = document.getElementById('m6-bounces') as HTMLInputElement | null;
+    if (bounces !== null) bounces.min = String(info.minBounces ?? 0);
+    setRange('m6-bounces', info.defaults.bounces, info.minBounces ?? 0);
+    setRange('m6-bias', info.defaults.bias);
+    setRange('m6-exposure', info.defaults.exposure);
+    const denoise = document.getElementById('m6-denoise') as HTMLInputElement | null;
+    if (denoise !== null) denoise.checked = info.defaults.denoise;
+  }
+
+  private clearBackdrop(): void {
+    const canvas = document.getElementById('m6-canvas') as HTMLCanvasElement | null;
+    if (canvas !== null) {
+      canvas.style.backgroundImage = '';
+    }
+  }
+
+  /** Show a tone-mapped preview of the scene's environment panorama behind the transparent canvas. */
+  private updateBackdrop(scene: BakeScene): void {
+    const canvas = document.getElementById('m6-canvas') as HTMLCanvasElement | null;
+    if (canvas === null) return;
+    const panorama = sceneEnvironmentPanorama(scene);
+    const url = panorama === null ? null : panoramaPreviewDataUrl(panorama, 1);
+    canvas.style.backgroundImage = url === null ? '' : `url(${url})`;
   }
 
   /* ---------------------------------------------------------------- */
@@ -274,13 +539,22 @@ export class M6Controller {
       notes.className = 'hint';
       notes.textContent = `${built.label} — ${built.notes.join(' · ')}`;
       if (timings) timings.append(notes);
+      const sceneNotes = document.getElementById('scene-info-notes');
+      if (sceneNotes !== null && built.notes.length > 0) sceneNotes.textContent = built.notes.join(' · ');
 
+      if (this.lastBake === null || this.lastBake.kind !== built.kind) {
+        this.camera = { ...built.camera };
+      }
+      this.currentDynamic = { ...built.dynamic };
+      this.updateBackdrop(built.scene);
+
+      const bounces = Math.max(built.info?.minBounces ?? 0, this.bounces());
       this.lightmapper ??= new Lightmapper({ device: this.device });
       const clock = new StageClock();
       const denoise = this.checked('m6-denoise') ? { strength: 1, range: 8 } : null;
       const result = await this.lightmapper.bake(built.scene, {
         quality: this.quality(),
-        bounces: this.bounces(),
+        bounces,
         denoise,
         atlasMaxSize: this.atlasMaxSize(),
         bias: this.bias(),
@@ -326,7 +600,7 @@ export class M6Controller {
         'm6-status',
         `<span class="status-ok">Baked in ${totalSeconds.toFixed(1)} s.</span> ` +
           `Atlas ${result.atlasSize[0]}×${result.atlasSize[1]} × ${result.atlasSlices} slice(s), ` +
-          `${result.rayCount} rays per texel, ${this.bounces()} bounce(s), ${probeCount} light probes × ${result.probeRayCount} rays.`,
+          `${result.rayCount} rays per texel, ${bounces} bounce(s), ${probeCount} light probes × ${result.probeRayCount} rays.`,
       );
       if (result.warnings.length > 0) {
         for (const warning of result.warnings) {
@@ -455,7 +729,7 @@ export class M6Controller {
     if (this.device === null || this.context === null || this.canvas === null) return;
     this.viewer?.destroy();
     const format = navigator.gpu.getPreferredCanvasFormat();
-    this.context.configure({ device: this.device, format, alphaMode: 'opaque' });
+    this.context.configure({ device: this.device, format, alphaMode: 'premultiplied' });
     this.viewer = Viewer.create(this.device, format, scene);
     // The depth buffer follows the canvas' drawing buffer.
     this.depthTexture?.destroy();
@@ -495,13 +769,18 @@ export class M6Controller {
   private spherePosition(now = performance.now()): [number, number, number] {
     const t = this.checked('m6-animate') ? (now - this.animateFrom) / 1000 : 0;
     const angle = t * 0.45;
-    return [0.45 * Math.sin(angle), 0.55, 0.2 + 0.45 * Math.cos(angle)];
+    const d = this.currentDynamic;
+    return [d.center[0] + d.orbitX * Math.sin(angle), d.center[1], d.center[2] + d.orbitZ * Math.cos(angle)];
   }
 
   private draw(): void {
     if (this.viewer === null || this.context === null || this.canvas === null || this.depthView === null) return;
     const mode = (document.getElementById('m6-view-mode') as HTMLSelectElement | null)?.value ?? 'lit';
-    this.viewer.setDynamicObject({ position: this.spherePosition(), radius: 0.3, baseColor: [0.86, 0.86, 0.86] });
+    this.viewer.setDynamicObject({
+      position: this.spherePosition(),
+      radius: this.currentDynamic.radius,
+      baseColor: this.currentDynamic.baseColor,
+    });
     const options: ViewerFrameOptions = {
       camera: this.camera,
       exposure: this.exposure(),
@@ -509,6 +788,7 @@ export class M6Controller {
       showStatic: mode !== 'probes',
       unlit: mode === 'albedo',
       showProbes: this.checked('m6-show-probes'),
+      transparent: true,
     };
     try {
       this.viewer.render(
@@ -533,7 +813,11 @@ export class M6Controller {
     const viewer = Viewer.create(this.device, 'rgba8unorm', this.viewerScene);
     const target = createOffscreenTarget(this.device, width, height);
     try {
-      viewer.setDynamicObject({ position: this.spherePosition(), radius: 0.3, baseColor: [0.86, 0.86, 0.86] });
+      viewer.setDynamicObject({
+        position: this.spherePosition(),
+        radius: this.currentDynamic.radius,
+        baseColor: this.currentDynamic.baseColor,
+      });
       viewer.render(target.target, { camera: this.camera, exposure: this.exposure(), ...options.frame });
       const pixels = await readOffscreen(this.device, target);
       return { width, height, pixels };
@@ -567,23 +851,56 @@ export class M6Controller {
 
     const canvas = document.getElementById('m6-canvas') as HTMLCanvasElement | null;
     if (canvas !== null) {
-      let dragging = false;
+      // Pointer events: one pointer orbits, two pointers pinch-zoom (mobile friendly).
+      const pointers = new Map<number, { x: number; y: number }>();
       let lastX = 0;
       let lastY = 0;
+      let pinchDistance = 0;
+      const distanceBetween = (): number => {
+        const values = Array.from(pointers.values());
+        if (values.length < 2) return 0;
+        return Math.hypot(values[0]!.x - values[1]!.x, values[0]!.y - values[1]!.y);
+      };
       canvas.addEventListener('pointerdown', (event) => {
-        dragging = true;
-        lastX = event.clientX;
-        lastY = event.clientY;
         canvas.setPointerCapture(event.pointerId);
+        pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+        if (pointers.size === 1) {
+          lastX = event.clientX;
+          lastY = event.clientY;
+        } else if (pointers.size === 2) {
+          pinchDistance = distanceBetween();
+        }
       });
       canvas.addEventListener('pointermove', (event) => {
-        if (!dragging) return;
-        this.camera = orbitBy(this.camera, -(event.clientX - lastX) * 0.006, (event.clientY - lastY) * 0.006, 0);
-        lastX = event.clientX;
-        lastY = event.clientY;
+        const current = pointers.get(event.pointerId);
+        if (current === undefined) return;
+        current.x = event.clientX;
+        current.y = event.clientY;
+        if (pointers.size === 1) {
+          this.camera = orbitBy(this.camera, -(event.clientX - lastX) * 0.006, (event.clientY - lastY) * 0.006, 0);
+          lastX = event.clientX;
+          lastY = event.clientY;
+        } else if (pointers.size === 2) {
+          const next = distanceBetween();
+          if (pinchDistance > 0 && next > 0) {
+            // Spreading fingers (next > prev) zooms in (negative wheel).
+            this.camera = orbitBy(this.camera, 0, 0, Math.log(pinchDistance / next) * 1.6);
+          }
+          pinchDistance = next;
+          const first = Array.from(pointers.values())[0]!;
+          lastX = first.x;
+          lastY = first.y;
+        }
       });
-      const end = (): void => {
-        dragging = false;
+      const end = (event: PointerEvent): void => {
+        pointers.delete(event.pointerId);
+        if (pointers.size === 1) {
+          const remaining = Array.from(pointers.values())[0]!;
+          lastX = remaining.x;
+          lastY = remaining.y;
+        } else if (pointers.size < 2) {
+          pinchDistance = 0;
+        }
       };
       canvas.addEventListener('pointerup', end);
       canvas.addEventListener('pointercancel', end);
@@ -596,7 +913,8 @@ export class M6Controller {
         { passive: false },
       );
       canvas.addEventListener('dblclick', () => {
-        this.camera = { ...DEFAULT_ORBIT };
+        const info = this.infoFor(this.selectedKind);
+        this.camera = { ...(info?.camera ?? DEFAULT_ORBIT) };
       });
     }
 
@@ -604,11 +922,19 @@ export class M6Controller {
     file?.addEventListener('change', () => {
       void this.loadFiles(file.files);
     });
+    for (const card of Array.from(document.querySelectorAll<HTMLButtonElement>('button.scene-card[data-scene]'))) {
+      card.addEventListener('click', () => {
+        const kind = card.dataset.scene;
+        if (this.validKind(kind)) this.selectScene(kind);
+      });
+    }
     const select = document.getElementById('m6-scene') as HTMLSelectElement | null;
     select?.addEventListener('change', () => {
       if (select.value === 'file' && this.fileBytes === null) {
         file?.click();
+        return;
       }
+      if (this.validKind(select.value)) this.selectScene(select.value);
     });
   }
 
@@ -633,9 +959,8 @@ export class M6Controller {
       return;
     }
     this.fileName = main.name;
-    setText('m6-status', `Loaded “${main.name}” — click Bake.`);
-    const select = document.getElementById('m6-scene') as HTMLSelectElement | null;
-    if (select !== null) select.value = 'file';
+    this.selectScene('file', { applyDefaults: false, updateStatus: false });
+    setText('m6-status', `Loaded “${main.name}” — click Bake to light it.`);
   }
 
   /* ---------------------------------------------------------------- */

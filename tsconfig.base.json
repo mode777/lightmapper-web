@@ -5,6 +5,14 @@
     "moduleResolution": "bundler",
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "types": ["@webgpu/types"],
+    "baseUrl": ".",
+    "paths": {
+      "@lightmapper/core": ["./packages/core/src/index.ts"],
+      "@lightmapper/shaders": ["./packages/shaders/src/index.ts"],
+      "@lightmapper/gbuffer": ["./packages/gbuffer/src/index.ts"],
+      "@lightmapper/unwrap": ["./packages/unwrap/src/index.ts"],
+      "@lightmapper/io": ["./packages/io/src/index.ts"]
+    },
     "strict": true,
     "noUncheckedIndexedAccess": false,
     "noFallthroughCasesInSwitch": true,

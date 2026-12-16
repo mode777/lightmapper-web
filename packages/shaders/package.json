@@ -1,22 +1,47 @@
 {
   "name": "@lightmapper/shaders",
-  "version": "0.0.1",
-  "description": "WGSL ports of Godot lightmapper kernels (modules/lightmapper_rd), consumed as source strings",
+  "version": "0.1.0",
+  "description": "WGSL ports of Godot's lightmapper kernels (modules/lightmapper_rd), exported as source strings",
   "license": "MIT",
   "type": "module",
+  "sideEffects": false,
   "main": "./dist/index.js",
-  "types": "./src/index.ts",
+  "types": "./dist/index.d.ts",
   "exports": {
     ".": {
-      "types": "./src/index.ts",
-      "development": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
       "default": "./dist/index.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "files": [
-    "src",
-    "dist"
+    "dist",
+    "LICENSE",
+    "NOTICE.md",
+    "README.md"
   ],
+  "keywords": [
+    "lightmapper",
+    "webgpu",
+    "wgsl",
+    "godot",
+    "lightmap",
+    "baking",
+    "shaders"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mode777/lightmapper-web.git",
+    "directory": "packages/shaders"
+  },
+  "homepage": "https://github.com/mode777/lightmapper-web#readme",
+  "bugs": {
+    "url": "https://github.com/mode777/lightmapper-web/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "tsup"
   }

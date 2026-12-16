@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { SH_COEFFICIENT_NAMES, probeIrradiance, probeIrradianceOverPi } from '../src/index.js';
+import { SH_COEFFICIENT_NAMES, probeIrradiance, probeIrradianceOverPi } from './internal.js';
 
 /**
  * The consumer-side SH evaluation of baked light probes, against textbook

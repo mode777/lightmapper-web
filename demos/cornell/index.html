@@ -3,32 +3,230 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>lightmapper-web — Cornell demo</title>
+    <meta name="theme-color" content="#0c1117" />
+    <meta
+      name="description"
+      content="lightmapper-web — Godot 4's GPU lightmapper ported to WebGPU. Bake lightmaps and light probes for the Cornell box, a Sponza-inspired atrium, or Suzanne under a studio HDRI — right in your browser."
+    />
+    <title>lightmapper-web — GPU lightmap showcase</title>
     <link rel="stylesheet" href="./src/style.css" />
   </head>
   <body>
     <main>
-      <header>
-        <h1>lightmapper-web</h1>
-        <p class="tagline">
-          Godot&nbsp;4&rsquo;s GPU lightmapper, ported to WebGPU. Pick a Cornell box below,
-          click <em>Bake</em>, and watch it light up from its own lightmap and light
-          probes — everything runs on your GPU, in this tab. The stage-by-stage
-          diagnostics follow further down the page.
-        </p>
+      <header class="hero">
+        <div class="hero-top">
+          <a class="brand" href="./" aria-label="lightmapper-web home">
+            <span class="brand-mark" aria-hidden="true"></span>
+            <span>lightmapper-web</span>
+          </a>
+          <nav class="hero-links" aria-label="Project links">
+            <a href="https://github.com/mode777/lightmapper-web/blob/main/docs/USAGE.md">Docs</a>
+            <a href="https://github.com/mode777/lightmapper-web">GitHub</a>
+          </nav>
+        </div>
+        <div class="hero-copy">
+          <p class="eyebrow">Godot 4&rsquo;s GPU lightmapper · WebGPU port</p>
+          <h1>Bake lightmaps<br /><span>right in the browser.</span></h1>
+          <p class="tagline">
+            Pick a famous scene, press <em>Bake</em>, and watch direct light, path-traced
+            bounces, light probes and the JNLM denoiser turn it into a finished lightmap —
+            all on your GPU, in this tab. Orbit the result: static surfaces sample their
+            lightmap, the moving sphere is lit by the baked probes.
+          </p>
+          <div class="status-bar">
+            <span id="gpu-badge" class="badge">Probing WebGPU…</span>
+            <span class="badge badge-subtle">No server · no native build</span>
+          </div>
+        </div>
       </header>
 
-      <section id="webgpu-status" class="card">
-        <h2>WebGPU capability probe</h2>
-        <div id="probe">Probing…</div>
-        <canvas id="clear-canvas" width="320" height="180"></canvas>
-        <p class="hint">
-          The swatch above is cleared by a real WebGPU render pass — if it is teal, your
-          browser is running WebGPU right now.
-        </p>
+      <section id="capability" class="panel capability" aria-label="WebGPU capability">
+        <details>
+          <summary>WebGPU capability probe &amp; device limits</summary>
+          <div id="probe">Probing…</div>
+          <canvas id="clear-canvas" width="320" height="180"></canvas>
+          <p class="hint">
+            The swatch above is cleared by a real WebGPU render pass — if it is teal, your
+            browser is running WebGPU right now.
+          </p>
+        </details>
       </section>
 
-      <section class="card">
+      <section class="panel showroom" aria-label="Lightmap showcase">
+        <div class="scene-picker" role="group" aria-label="Choose a scene">
+          <button class="scene-card is-active" type="button" data-scene="procedural" aria-pressed="true">
+            <span class="scene-thumb thumb-cornell" aria-hidden="true"></span>
+            <span class="scene-tag">Classic</span>
+            <strong>Cornell Box</strong>
+            <span class="scene-sub">Red &amp; green room</span>
+          </button>
+          <button class="scene-card" type="button" data-scene="sponza" aria-pressed="false">
+            <span class="scene-thumb thumb-sponza" aria-hidden="true"></span>
+            <span class="scene-tag">Architecture</span>
+            <strong>Sponza Atrium</strong>
+            <span class="scene-sub">Sunlit colonnade</span>
+          </button>
+          <button class="scene-card" type="button" data-scene="suzanne-hdri" aria-pressed="false">
+            <span class="scene-thumb thumb-suzanne" aria-hidden="true"></span>
+            <span class="scene-tag">HDRI</span>
+            <strong>Suzanne Studio</strong>
+            <span class="scene-sub">Image-based lighting</span>
+          </button>
+          <label class="scene-card scene-card-file" data-scene="file" aria-current="false">
+            <span class="scene-thumb thumb-file" aria-hidden="true"></span>
+            <span class="scene-tag">Custom</span>
+            <strong>Your glTF</strong>
+            <span class="scene-sub">Drop in a .glb / .gltf</span>
+            <input
+              id="m6-file"
+              class="visually-hidden"
+              type="file"
+              accept=".glb,.gltf,model/gltf-binary,model/gltf+json"
+              multiple
+            />
+          </label>
+        </div>
+
+        <div class="scene-info">
+          <div class="scene-info-head">
+            <span id="scene-info-tag" class="pill">Classic</span>
+            <strong id="scene-info-title">Cornell Box</strong>
+          </div>
+          <p id="scene-info-description">
+            The canonical path-tracing box: red and green side walls, two boxes, an emissive
+            ceiling lamp and a warm omni light. The frozen baseline fixture.
+          </p>
+          <p id="scene-info-notes" class="hint"></p>
+        </div>
+
+        <div class="workspace">
+          <div class="viewer-column">
+            <div class="viewer-wrap">
+              <canvas id="m6-canvas" width="960" height="540"></canvas>
+            </div>
+            <p class="hint viewer-hint">
+              Drag to orbit · scroll or pinch to zoom · double-click to reset. The moving
+              sphere is not in the lightmap — it is lit per vertex by the baked light probes.
+            </p>
+          </div>
+
+          <aside class="control-column" aria-label="Bake controls and result">
+            <div class="primary-actions">
+              <button id="run-m6" class="stage-button primary" type="button" disabled>Bake scene</button>
+              <button id="cancel-m6" class="stage-button secondary" type="button" disabled>Cancel</button>
+            </div>
+            <div class="progress-row">
+              <progress id="m6-progress" max="1" value="0"></progress>
+            </div>
+            <p id="m6-status" class="stage-status">Waiting for the capability probe…</p>
+
+            <div class="settings-grid">
+              <label for="m6-quality">
+                Quality
+                <select id="m6-quality">
+                  <option value="low" selected>Low — 32 rays</option>
+                  <option value="medium">Medium — 128 rays</option>
+                  <option value="high">High — 512 rays</option>
+                  <option value="ultra">Ultra — 2048 rays</option>
+                </select>
+              </label>
+              <label for="m6-bounces">
+                Bounces
+                <span class="range-row">
+                  <input id="m6-bounces" type="range" min="0" max="16" step="1" value="2" />
+                  <output id="m6-bounces-out">2</output>
+                </span>
+              </label>
+              <label for="m6-atlas">
+                Atlas
+                <select id="m6-atlas">
+                  <option value="512">512</option>
+                  <option value="1024" selected>1024</option>
+                  <option value="2048">2048</option>
+                </select>
+              </label>
+              <label class="check-label" for="m6-denoise">
+                <input id="m6-denoise" type="checkbox" checked /> Denoise (JNLM)
+              </label>
+            </div>
+
+            <details class="mini-details" open>
+              <summary>View &amp; display</summary>
+              <div class="controls compact">
+                <label for="m6-view-mode">
+                  View
+                  <select id="m6-view-mode">
+                    <option value="lit" selected>Lightmap + probes</option>
+                    <option value="static">Lightmap only</option>
+                    <option value="probes">Probes only (sphere)</option>
+                    <option value="albedo">Albedo (unlit)</option>
+                  </select>
+                </label>
+                <label for="m6-exposure">
+                  Exposure
+                  <span class="range-row">
+                    <input id="m6-exposure" type="range" min="0.1" max="16" step="0.1" value="4" />
+                    <output id="m6-exposure-out">4.0</output>
+                  </span>
+                </label>
+                <label class="check-label" for="m6-animate">
+                  <input id="m6-animate" type="checkbox" checked /> Animate sphere
+                </label>
+                <label class="check-label" for="m6-show-probes">
+                  <input id="m6-show-probes" type="checkbox" /> Show light probes
+                </label>
+              </div>
+            </details>
+
+            <details class="mini-details">
+              <summary>Advanced settings</summary>
+              <div class="controls compact">
+                <label for="m6-bias">
+                  Ray bias
+                  <span class="range-row">
+                    <input id="m6-bias" type="range" min="0.001" max="0.1" step="0.001" value="0.01" />
+                    <output id="m6-bias-out">0.010</output>
+                  </span>
+                </label>
+              </div>
+              <p class="hint">
+                Faithful to Godot 4&rsquo;s lightmapper, including its quirks: the ceiling of
+                the Cornell box casts no direct shadow of the lamp (no direct shadows on
+                surfaces facing straight down), and the dilate shifts the finished lightmap
+                by one texel (<code>docs/PORTING_PLAYBOOK.md</code> §9.1, §9.11).
+              </p>
+              <select id="m6-scene" class="visually-hidden" tabindex="-1" aria-hidden="true">
+                <option value="procedural" selected>Cornell box (procedural)</option>
+                <option value="sponza">Sponza-inspired atrium</option>
+                <option value="suzanne-hdri">Suzanne — HDRI studio</option>
+                <option value="file">Your glTF file…</option>
+                <option value="gltf-uv2">Cornell box as glTF (TEXCOORD_1)</option>
+                <option value="gltf-unwrap">Cornell box as glTF (unwrapped on load)</option>
+              </select>
+            </details>
+
+            <details class="mini-details">
+              <summary>Stage timings</summary>
+              <div id="m6-timings" class="timings-host"></div>
+            </details>
+
+            <details class="mini-details outputs">
+              <summary>Downloads &amp; finished lightmap</summary>
+              <div id="m6-output" class="stage-output"></div>
+            </details>
+          </aside>
+        </div>
+      </section>
+
+      <section class="panel diagnostics" aria-label="Developer diagnostics">
+        <details>
+          <summary>Developer diagnostics — raw pipeline stages (M2–M5)</summary>
+          <p class="hint section-hint">
+            The milestone views run one stage at a time on the frozen Cornell fixture: the
+            G-buffer atlases (M2), the direct lightmap (M3), bounces and probes (M4), and the
+            finishing passes side by side (M5). They are kept for verification and debugging.
+          </p>
+          <section class="card">
         <h2>M2 — G-buffer stage</h2>
         <p>
           Runs the milestone-2 pipeline on the fixture scene: material UV2 rendering →
@@ -39,8 +237,7 @@
         <p id="m2-status" class="stage-status">Waiting for the capability probe…</p>
         <div id="m2-output" class="stage-output"></div>
       </section>
-
-      <section class="card">
+          <section class="card">
         <h2>M3 — Direct light</h2>
         <p>
           The M2 stages followed by the primary kernel (<code>lm_primary.wgsl</code>): every
@@ -78,8 +275,7 @@
         <p id="m3-status" class="stage-status">Waiting for the capability probe…</p>
         <div id="m3-output" class="stage-output"></div>
       </section>
-
-      <section class="card">
+          <section class="card">
         <h2>M4 — Indirect light + light probes</h2>
         <p>
           The M3 stages followed by the secondary kernel (<code>lm_secondary.wgsl</code>):
@@ -141,111 +337,7 @@
         <p id="m4-status" class="stage-status">Waiting for the capability probe…</p>
         <div id="m4-output" class="stage-output"></div>
       </section>
-
-      <section id="m6-card" class="card wide">
-        <h2>Bake the Cornell box</h2>
-        <p>
-          The whole pipeline, one click: the scene is unwrapped (or its own lightmap UVs
-          are kept), the G-buffer is rasterized, direct light and path-traced bounces are
-          traced, light probes are baked, and the JNLM denoiser, dilate and seam blend
-          finish the atlas — then the result is rendered right here, the way a game would
-          consume it: static surfaces sample their finished lightmap, the moving sphere is
-          lit by the baked light probes.
-        </p>
-        <p class="hint">
-          Everything here is faithful to Godot 4&rsquo;s lightmapper, including its quirks:
-          the ceiling shows no shadow of the lamp (the lightmapper casts none on surfaces
-          facing straight down), and the dilate shifts the finished lightmap one texel
-          (docs/PORTING_PLAYBOOK.md §9.1, §9.11).
-        </p>
-        <div class="controls">
-          <label for="m6-scene"
-            >Scene
-            <select id="m6-scene">
-              <option value="procedural" selected>Cornell box (procedural)</option>
-              <option value="gltf-uv2">Cornell box as glTF (TEXCOORD_1)</option>
-              <option value="gltf-unwrap">Cornell box as glTF (unwrapped on load)</option>
-              <option value="file">Your glTF file…</option>
-            </select></label
-          >
-          <label for="m6-file" class="file-label"
-            >…or load <input id="m6-file" type="file" accept=".glb,.gltf,model/gltf-binary,model/gltf+json" multiple /></label
-          >
-        </div>
-        <div class="controls">
-          <label for="m6-quality"
-            >Quality
-            <select id="m6-quality">
-              <option value="low" selected>Low — 32 rays</option>
-              <option value="medium">Medium — 128 rays</option>
-              <option value="high">High — 512 rays</option>
-              <option value="ultra">Ultra — 2048 rays</option>
-            </select></label
-          >
-          <label for="m6-bounces"
-            >Bounces <input id="m6-bounces" type="range" min="0" max="16" step="1" value="2" />
-            <output id="m6-bounces-out">2</output></label
-          >
-          <label for="m6-atlas"
-            >Atlas
-            <select id="m6-atlas">
-              <option value="512">512</option>
-              <option value="1024" selected>1024</option>
-              <option value="2048">2048</option>
-            </select></label
-          >
-          <label for="m6-bias"
-            >Ray bias <input id="m6-bias" type="range" min="0.001" max="0.1" step="0.001" value="0.01" />
-            <output id="m6-bias-out">0.010</output></label
-          >
-          <label for="m6-denoise"><input id="m6-denoise" type="checkbox" checked /> Denoise (JNLM)</label>
-          <button id="run-m6" class="stage-button" disabled>Bake</button>
-          <button id="cancel-m6" class="stage-button secondary" disabled>Cancel</button>
-        </div>
-        <div class="progress-row">
-          <progress id="m6-progress" max="1" value="0"></progress>
-          <span id="m6-status" class="stage-status">Waiting for the capability probe…</span>
-        </div>
-        <div id="m6-timings" class="timings-host"></div>
-
-        <div class="viewer-wrap">
-          <canvas id="m6-canvas" width="960" height="540"></canvas>
-          <p class="hint viewer-hint">
-            Drag to orbit, wheel to zoom, double-click to reset. The sphere is a dynamic
-            object: it is not in the lightmap, and gets its light from the probes.
-          </p>
-        </div>
-        <div class="controls">
-          <label for="m6-view-mode"
-            >View
-            <select id="m6-view-mode">
-              <option value="lit" selected>Lightmap + probes</option>
-              <option value="static">Lightmap only (static surfaces)</option>
-              <option value="probes">Probes only (the sphere)</option>
-              <option value="albedo">Albedo (unlit)</option>
-            </select></label
-          >
-          <label for="m6-exposure"
-            >Exposure <input id="m6-exposure" type="range" min="0.1" max="16" step="0.1" value="4" />
-            <output id="m6-exposure-out">4.0</output></label
-          >
-          <label for="m6-animate"><input id="m6-animate" type="checkbox" checked /> Animate the sphere</label>
-          <label for="m6-show-probes"><input id="m6-show-probes" type="checkbox" /> Show light probes</label>
-        </div>
-        <details class="outputs">
-          <summary>Downloads &amp; the finished lightmap</summary>
-          <div id="m6-output" class="stage-output"></div>
-        </details>
-      </section>
-
-      <h2 class="section-title">Stage diagnostics</h2>
-      <p class="hint section-hint">
-        The milestones below run one part of the pipeline at a time on the same fixture, to
-        look at what each stage produced: the G-buffer atlases (M2), the direct lightmap
-        (M3), bounces and probes (M4), and the finishing passes side by side (M5).
-      </p>
-
-      <section class="card">
+          <section class="card">
         <h2>M5 — Finishing passes: denoise, dilate, seam blend</h2>
         <p>
           The whole bake, end to end: every stage above, then the JNLM denoiser
@@ -313,20 +405,17 @@
         <p id="m5-status" class="stage-status">Waiting for the capability probe…</p>
         <div id="m5-output" class="stage-output"></div>
       </section>
-
-      <section class="card">
-        <h2>Roadmap status</h2>
-        <ul id="roadmap-status">
-          <li data-state="done"><b>M0 — Foundations</b> repo, CI (typecheck + unit + naga WGSL validation), demo shell, bit-exact hash &amp; struct-layout ports</li>
-          <li data-state="done"><b>M1 — Data plane</b> scene API, atlas packer, acceleration structure</li>
-          <li data-state="done"><b>M2 — G-buffer</b> split raster passes, un-occlusion</li>
-          <li data-state="done"><b>M3 — Direct light</b> primary kernel, soft shadows, transparency</li>
-          <li data-state="done"><b>M4 — Indirect + probes</b> bounce kernel, path tracing, SH light probes</li>
-          <li data-state="done"><b>M5 — Finishing</b> JNLM denoise, seam blending, dilate, shadowmask</li>
-          <li data-state="done"><b>M6 — Demo</b> the Cornell-box bake, glTF scenes, the lightmapped viewer</li>
-        </ul>
-        <p class="hint">Details: <a href="https://github.com/mode777/lightmapper-web/blob/main/docs/ROADMAP.md">docs/ROADMAP.md</a></p>
+        </details>
       </section>
+
+      <footer class="footer">
+        <p>
+          MIT-licensed port of Godot 4&rsquo;s lightmapper — see
+          <a href="https://github.com/mode777/lightmapper-web/blob/main/docs/USAGE.md">usage guide</a>,
+          <a href="https://github.com/mode777/lightmapper-web/blob/main/docs/DESIGN.md">design &amp; contracts</a>
+          and <a href="https://github.com/mode777/lightmapper-web/blob/main/NOTICE.md">upstream attribution</a>.
+        </p>
+      </footer>
     </main>
     <script type="module" src="/src/main.ts"></script>
   </body>

@@ -12,7 +12,7 @@ import {
   checkDeviceRequirements,
   describeLimitProblems,
   requiredLimitsFor,
-} from '../src/index.js';
+} from './internal.js';
 import { coreLimits, quadScene, recordingDevice, withFakeAccelWorker, withOwnedDevice, type FakeGpuRecorder } from './helpers/fake-gpu.js';
 
 /**
